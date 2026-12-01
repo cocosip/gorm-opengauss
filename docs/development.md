@@ -12,12 +12,14 @@ integration suite in `tests/integration`. Offline verification (`go build`, `go 
 `go mod tidy -diff`, `golangci-lint --build-tags=integration`) is clean.
 
 **Recorded live run (M1 acceptance):** openGauss **7.0.0 build 2397a86f**, database `risdb`,
-`datcompatibility = B`, driver `github.com/cocosip/go-opengauss` **v0.1.0**, `gorm.io/gorm` **v1.31.2**,
+`datcompatibility = B`, driver `github.com/cocosip/go-opengauss` **v0.1.2**, `gorm.io/gorm` **v1.31.2**,
 13 integration tests, 13 pass, 0 fail, 0 skip. Run with
 `go test -tags=integration ./tests/integration -count=1`. The B-mode boundaries this run proved are
-recorded in design.md §5.5, §5.6 and §7 (R15–R17).
+recorded in design.md §5.5, §5.6 and §7 (R15–R17). The run was repeated on **driver v0.1.2** after removing
+the dialect's `uint64` workaround: the driver's new `driver.NamedValueChecker` accepts the value itself, so
+`BindVarTo` now binds every argument untouched, and the `uint64` boundary test still passes.
 
-Driver dependency is the published `github.com/cocosip/go-opengauss` **v0.1.0** (no `replace`);
+Driver dependency is the published `github.com/cocosip/go-opengauss` **v0.1.2** (no `replace`);
 `gorm.io/gorm` **v1.31.2**. Only the M1 target (openGauss 7.x) is in scope for the first usable release;
 6.x/5.x and the remaining compatibility modes are M2 acceptance items.
 
@@ -54,7 +56,7 @@ Driver dependency is the published `github.com/cocosip/go-opengauss` **v0.1.0** 
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G01 | Initialize module | `go.mod` with module `github.com/cocosip/gorm-opengauss` and `go 1.26.0`, `doc.go` with the package comment stating the supported scope, and the dependency pins (`gorm.io/gorm@v1.31.2`, `github.com/cocosip/go-opengauss@v0.1.0`, both remote, no `replace`) with a committed `go.sum` | — | `go build ./...`, `go vet ./...` and `go mod tidy -diff` pass | ✅ |
+| G01 | Initialize module | `go.mod` with module `github.com/cocosip/gorm-opengauss` and `go 1.26.0`, `doc.go` with the package comment stating the supported scope, and the dependency pins (`gorm.io/gorm@v1.31.2`, `github.com/cocosip/go-opengauss@v0.1.2`, both remote, no `replace`) with a committed `go.sum` | — | `go build ./...`, `go vet ./...` and `go mod tidy -diff` pass | ✅ |
 | G02 | README skeleton | Purpose, development status warning, requirements table, intended `gorm.Open` usage matching design.md §3, `sslmode` default warning (design.md §1.1, R11), documentation index, license pointer | — | Review passes; every statement matches design.md and marks unverified scope as planned | ✅ |
 | G03 | CI/CD skeleton | `.github/workflows/ci.yml` (test matrix Ubuntu/Windows/macOS, `CGO_ENABLED=0`, Ubuntu-only `go mod verify`/`go build`/integration compile/race+coverage upload, lint job with `gofmt -l`, `go mod tidy -diff`, `actionlint`, `golangci-lint --build-tags=integration`), `codeql.yml` (`build-mode: manual`, weekly cron), `release.yml` (tag `v*`, tests, build, changelog, release), `dependabot.yml` (weekly, grouped) | — | Files match design.md §12 and parse as YAML; `actionlint` v1.7.12 reports no error. The `go build`/`go test`/`golangci-lint` steps can only pass once G01 lands the first package | ✅ |
 | G04 | Lint and repository hygiene | `.golangci.yml` (`version: "2"`, 10m timeout, the eleven linters of design.md §12, `_test.go` exclusions for `goconst`/`unparam`), `.gitignore` (build output, coverage, IDE/OS, agent session dirs, `gorm-ogtest-report.json`, `tests/acceptance/*.local.json`, `tests/integration/*.local.env`), `.gitattributes` (`* text=auto eol=lf` plus explicit LF for the metadata files) | — | Config files parse as YAML; `git check-attr` reports `text: set` and `eol: lf` for tracked text files. The first real lint run is part of G21, because golangci-lint needs at least one package | ✅ |
@@ -128,7 +130,7 @@ Driver dependency is the published `github.com/cocosip/go-opengauss` **v0.1.0** 
 `☐` = not implemented · `—` = not applicable.
 
 The `7.x` and `B db` columns are the same recorded run: openGauss 7.0.0 build 2397a86f, database `risdb`,
-`datcompatibility = B`, driver v0.1.0, GORM v1.31.2, 12 integration tests all passing. The `6.x`/`5.x`
+`datcompatibility = B`, driver v0.1.2, GORM v1.31.2, 13 integration tests all passing. The `6.x`/`5.x`
 columns are M2 targets (G30). A cell is only `✅` for the mode it was executed in; the standard
 `ON CONFLICT` form has **not** been observed on this server, because the database is a B database.
 

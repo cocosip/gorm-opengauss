@@ -27,8 +27,8 @@
 //   - numeric, JSON, UUID, interval and array values arrive as text; keep them
 //     in string, []byte or a caller scanner instead of float64.
 //   - The driver has no LastInsertId; generated keys come from RETURNING.
-//   - database/sql rejects a uint64 above MaxInt64, so the dialect sends such a
-//     value as decimal text; uint64 columns map to numeric(20,0) accordingly.
+//   - A uint64 above MaxInt64 is accepted: the driver converts it to decimal
+//     text, and uint64 columns map to numeric(20,0) accordingly.
 //
 // Usage:
 //

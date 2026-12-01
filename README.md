@@ -5,7 +5,7 @@ An openGauss dialector for [GORM](https://gorm.io), built on
 wire protocol).
 
 > **Status: M1 implemented and verified live.** The offline suite and a 12-test live acceptance run pass on
-> openGauss 7.0.0 (build 2397a86f) with `datcompatibility = B`, driver v0.1.0 and GORM v1.31.2. The
+> openGauss 7.0.0 (build 2397a86f) with `datcompatibility = B`, driver v0.1.2 and GORM v1.31.2. The
 > verification matrix in [docs/development.md](docs/development.md) records exactly what has been executed
 > against which target; 6.x/5.x servers and the A/C/PG/D database modes are still M2 work.
 
@@ -15,7 +15,7 @@ wire protocol).
 | --- | --- |
 | Go | module `go 1.26.0` |
 | GORM | `gorm.io/gorm` v1.31.2 |
-| Driver | `github.com/cocosip/go-opengauss` v0.1.0 |
+| Driver | `github.com/cocosip/go-opengauss` v0.1.2 |
 | Server | openGauss 7.x verified; 6.x and 5.x are M2 acceptance targets |
 | CGO | Not required; both the driver and this dialector are pure Go |
 
@@ -23,9 +23,9 @@ wire protocol).
 go get github.com/cocosip/gorm-opengauss
 ```
 
-If `go get` fails with a checksum-database `404` for the driver version, that version is not in
-`sum.golang.org` yet; install once with `GOSUMDB=off` or `GOPRIVATE=github.com/cocosip/*`. A committed
-`go.sum` means builds and CI do not repeat that lookup.
+The module verifies against `sum.golang.org`; v0.1.2 was resolved from an empty module cache with default
+`GOSUMDB` settings. If you need to inspect or pre-validate a DSN before a pool exists, the driver exports
+`opengauss.ParseDSN(dsn) (*Config, error)`.
 
 ## Quick start
 
@@ -160,9 +160,10 @@ and stays untouched.
 
 Two boundaries are worth knowing before they surprise you:
 
-- **`uint64` above `MaxInt64`.** `database/sql`'s default converter rejects such a value
-  (`uint64 values with high bit set are not supported`). The dialector sends it as decimal text, which the
-  server converts to `numeric`; the `18446744073709551615` boundary is covered by the live suite.
+- **`uint64` above `MaxInt64`.** `database/sql`'s default converter would reject such a value, so the
+  driver converts it to decimal text (v0.1.2), which the server parses as `numeric`. Nothing is truncated
+  and the dialector does not rewrite parameters; the `18446744073709551615` boundary is covered by the live
+  suite.
 - **`numeric`, JSON, UUID, interval and array values arrive as text.** Scan them into `string`,
   `json.RawMessage` or a caller scanner. A `float64` scan works but loses exactness.
 

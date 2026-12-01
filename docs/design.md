@@ -7,7 +7,7 @@ See [development.md](development.md) for implementation and acceptance status.
 - Module path: `github.com/cocosip/gorm-opengauss`; package name: `opengauss`
 - Development baseline: `gorm.io/gorm` **v1.31.2** (current latest); v1.25+ is a compatibility target,
   and support claims require a completed version matrix
-- Driver baseline: `github.com/cocosip/go-opengauss` **v0.1.0** (remote module, no `replace`)
+- Driver baseline: `github.com/cocosip/go-opengauss` **v0.1.2** (remote module, no `replace`)
 - Go version: **1.26.0**, as required by the underlying driver
 - Server targets: openGauss 7.x first (M1), then 6.x and 5.x (M2); database compatibility modes
   A/B/C/PG/D are server semantics, not separate dialect profiles
@@ -16,17 +16,17 @@ See [development.md](development.md) for implementation and acceptance status.
 
 ## 1. Background and constraints
 
-### 1.1 What the driver provides (verified against go-opengauss v0.1.0)
+### 1.1 What the driver provides (verified against go-opengauss v0.1.2)
 
 | Capability | Details | Implications for GORM |
 | --- | --- | --- |
 | Registration | Package `opengauss`, registered driver name `opengauss`, standard library only, no CGO | The dialect imports the package directly; no blank import is needed |
-| Entry points | `NewConnector(dsn string) (*Connector, error)` → `sql.OpenDB`; `NewConnectorWithDialer(dsn, dial)`; `sql.Open("opengauss", dsn)` | `Initialize` must use the driver parser and `sql.OpenDB`; no invented DSN format |
-| Structured config | `Config` is exported but `parseConfig` is **not**: there is no exported Config→Connector constructor | The dialector accepts a **DSN string only**; structured settings are expressed as DSN keys (§3, D4) |
+| Entry points | `NewConnector(dsn string) (*Connector, error)` → `sql.OpenDB`; `NewConnectorWithDialer(dsn, dial)`; `ParseDSN(dsn) (*Config, error)` (v0.1.2, validates without opening a connection); `sql.Open("opengauss", dsn)` | `Initialize` must use the driver parser and `sql.OpenDB`; no invented DSN format |
+| Structured config | `Config` and `ParseDSN` are exported, but there is still no exported Config→Connector constructor | The dialector accepts a **DSN string only**; structured settings are expressed as DSN keys, and `ParseDSN` is the way to validate one before a pool exists (§3, D4) |
 | DSN | libpq keyword/value **and** URL (`postgres://`, `postgresql://`, `opengauss://`); comma-separated host/port lists; service file, passfile and `PG*` environment fallback; **unknown parameters are errors** | The dialect never normalizes or re-serializes a DSN; every driver rejection propagates from `Initialize` |
 | DSN defaults | `host=localhost`, `dbname` defaults to `user`, `sslmode=prefer`, `vector_types=off` | Examples must pass `sslmode` explicitly: TLS is attempted by default and never downgraded |
 | Placeholders | Extended protocol with **`$n`**; the driver does **not** rewrite `?`; statements without arguments use the simple protocol | `BindVarTo` emits `$n`; `Explain` must use the numeric-placeholder path (§5.2) |
-| Parameters in | Text representation: `string`/`[]byte` pass through unchanged, `int64`/`float64` decimal, `bool` → `1`/`0`, `time.Time` ISO with zone offset, `nil` → NULL. **`[]byte` carries text, not a binary value** | A `bytea` parameter must already be `\x`-hex or escape text → the dialect ships `Bytea` (§6.2); a blanket pool-wide conversion is rejected |
+| Parameters in | Text representation: `string`/`[]byte` pass through unchanged, `int64`/`float64` decimal, `bool` → `1`/`0`, `time.Time` ISO with zone offset, `nil` → NULL. **`[]byte` carries text, not a binary value**. Since v0.1.2 a `driver.NamedValueChecker` on both the connection and the statement accepts `uint64`/`uint` (a value above `MaxInt64` is sent as decimal text) | A `bytea` parameter must already be `\x`-hex or escape text → the dialect ships `Bytea` (§6.2); a blanket pool-wide conversion is rejected. The dialect binds values untouched and leaves conversion to the driver |
 | Values out | Decoded by type OID: `bool`, `int2/int4/int8/oid`→`int64`, `float4/float8`→`float64`, `bytea`→`[]byte`, `date/timestamp/timestamptz`→`time.Time`; **every other type is returned as the exact server text** (numeric, JSON, UUID, interval, arrays, enums, domains) | Ordinary GORM fields work; exact decimals, JSON and vectors need text-aware fields or scanners (§6.2) |
 | Generated keys | `LastInsertId` returns a typed error ("use INSERT ... RETURNING"); `INSERT ... RETURNING` is supported | Create must list `RETURNING` in its clauses and let GORM scan the result (§5.5); there is no fallback |
 | Errors | `*opengauss.Error{Severity, Code (SQLSTATE), Message, Detail, Hint, Table, Column, Constraint, …}`; `errors.As` extracts it; local failures wrap `context` causes for `errors.Is` | `Translate` maps SQLSTATE values, never message text (§8) |
@@ -403,11 +403,12 @@ openGauss-specific types are reachable through the `type:` tag and stay text-val
   parameters with a zone offset. There is no `ParseTime` setting to get wrong.
 - **Empty string in an A-compatibility database equals NULL.** That is server semantics; the dialect does
   not emulate or mask it. Documented as a boundary in the README and the compatibility matrix (M2).
-- **`uint64` above `MaxInt64` is sent as text.** `database/sql`'s default converter rejects such a value
-  ("uint64 values with high bit set are not supported"), so `BindVarTo` rewrites exactly that value into its
-  decimal text form, which the server converts to `numeric`. This is the only parameter rewriting the
-  dialect performs, and it is what makes the documented `uint64` → `numeric(20,0)` mapping usable
-  (verified live with `18446744073709551615`).
+- **`uint64` above `MaxInt64` is accepted by the driver.** `database/sql`'s default converter rejects such a
+  value ("uint64 values with high bit set are not supported"); the driver's `driver.NamedValueChecker`
+  (v0.1.2) converts a `uint64`/`uint` above `MaxInt64` into decimal text, which the server parses as
+  `numeric`. The dialect therefore binds values untouched — `BindVarTo` used to perform that rewriting in
+  v0.1.0 and no longer does — and the documented `uint64` → `numeric(20,0)` mapping is usable end to end
+  (verified live with `18446744073709551615` on driver v0.1.2).
 
 ---
 
@@ -609,12 +610,12 @@ Rules:
 | R9 | Identifier folding and the 63-byte limit | Always quote; install `IdentifierMaxLength: 63` when the caller supplied no naming strategy |
 | R10 | GORM closes `db.DB()` when `Initialize` fails | Attach the pool last, close only owned pools, test caller-pool usability through `gorm.Open` |
 | R11 | `sslmode` defaults to `prefer`; a plaintext-only listener fails to connect | Quick start always passes `sslmode`; README explains the default and the no-downgrade rule |
-| R12 | The driver is v0.1.0 (pre-1.0) and its API may change | Pin the version, depend only on `NewConnector`/`DetectServerVersion`/`Error`/`ServerVersion`, and re-run the matrix on every upgrade |
+| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion` (the surface this dialect touches), and re-run the whole matrix on every upgrade — v0.1.1 → v0.1.2 was re-verified live |
 | R13 | A lost `COMMIT` answer has an unknown outcome | Never retried; documented; error translation returns the driver error unchanged |
 | R14 | Users expect dolphin, CE, logical replication or oGRAC support | Named explicitly as non-goals (§1.3); no partial or guessed support |
 | R15 | A B-compatibility database rejects `RETURNING` on `INSERT … ON DUPLICATE KEY UPDATE` (SQLSTATE `0A000`, live) | The B-mode conflict builder drops `RETURNING` (§5.5); the dialect reads back no generated value for an upsert, `RowsAffected` stays correct, and `Save` of rows that carry their key is unaffected. Reported upstream, not emulated |
 | R16 | A boolean literal column default is recorded as the text `false` whatever its value (live, `pg_get_expr` and `column_default`) | Report the declared default for that unresolved literal (§7) so AutoMigrate is stable; a real default change on a boolean column needs manual DDL. Reported upstream |
-| R17 | `database/sql` rejects a `uint64` above `MaxInt64` before the driver sees it | `BindVarTo` sends that one value as decimal text (§6.2), verified live at the `18446744073709551615` boundary; documented as the only parameter rewriting |
+| R17 | `database/sql` rejects a `uint64` above `MaxInt64` before the driver sees it | **Resolved in driver v0.1.2**: a `driver.NamedValueChecker` on the connection and the statement sends that value as decimal text (§6.2). The dialect had a temporary `BindVarTo` rewrite for v0.1.0 and removed it; the `18446744073709551615` boundary is covered by the live suite on v0.1.2 |
 
 ---
 
@@ -625,6 +626,6 @@ Rules:
 | D1 | Module path and package name | `github.com/cocosip/gorm-opengauss`, package `opengauss`, matching the driver and the sibling projects |
 | D2 | License | MIT, matching `gorm-oceanbase`; the `LICENSE` file is task G06 |
 | D3 | Minimum Go version | `1.26.0`, the driver's baseline |
-| D4 | Structured driver configuration (`Config.DSNConfig`) | Not offered: the driver exposes no exported Config→Connector constructor; a DSN is the only supported input |
+| D4 | Structured driver configuration (`Config.DSNConfig`) | Not offered: the driver exports `ParseDSN` and `Config` (v0.1.2) but still no Config→Connector constructor, so a DSN string is the only input. `ParseDSN` remains available to callers who want to validate a DSN before `gorm.Open` |
 | D5 | Integration DSN variable names | `OPENGAUSS_DSN` (M1 target), `OPENGAUSS_LEGACY_DSN` (5.x/6.x) and `OPENGAUSS_BCOMPAT_DSN` (B database) from M2 |
 | D6 | Auto-increment DDL | `serial` family in M1, re-decided in G32 only if live evidence forces it |
