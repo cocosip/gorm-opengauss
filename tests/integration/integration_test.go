@@ -83,6 +83,14 @@ type document struct {
 
 func (document) TableName() string { return "og_it_documents" }
 
+// vectorDocument exercises a vector column: vectors bind and scan as text.
+type vectorDocument struct {
+	ID        uint64 `gorm:"primaryKey"`
+	Embedding string `gorm:"type:vector(3)"`
+}
+
+func (vectorDocument) TableName() string { return "og_it_vectors" }
+
 // migrationV1 and migrationV2 describe the same table before and after an
 // incremental AutoMigrate: a widened column and two new ones.
 type migrationV1 struct {
@@ -166,7 +174,7 @@ func dropTables() {
 	}
 	for _, table := range []string{
 		"og_it_invoice_lines", "og_it_invoices", "og_it_counters", "og_it_documents",
-		"og_it_migrations", "og_it_ledgers", "og_it_accounts",
+		"og_it_vectors", "og_it_migrations", "og_it_ledgers", "og_it_accounts",
 	} {
 		_ = db.Exec("DROP TABLE IF EXISTS " + table + " CASCADE").Error
 	}
@@ -682,4 +690,61 @@ func TestOpenGaussMigratorIntrospection(t *testing.T) {
 // normalizeForTest lower-cases a catalog type name so assertions read naturally.
 func normalizeForTest(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
+}
+
+func TestOpenGaussVectorRoundTrip(t *testing.T) {
+	requireDSN(t)
+	dropTables()
+
+	// The vector type is a kernel type on 7.x and may be absent on a minimal
+	// install; a missing type is a skip, not a pass.
+	var vectorTypes int64
+	if err := db.Raw(`SELECT count(*) FROM pg_type WHERE typname = 'vector'`).Scan(&vectorTypes).Error; err != nil {
+		t.Fatalf("pg_type: %v", err)
+	}
+	if vectorTypes == 0 {
+		t.Skip("this server has no vector type")
+	}
+
+	if err := db.AutoMigrate(&vectorDocument{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	created := vectorDocument{Embedding: "[1,2,3]"}
+	if err := db.Create(&created).Error; err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if created.ID == 0 {
+		t.Fatalf("the key was not populated")
+	}
+
+	var loaded vectorDocument
+	if err := db.First(&loaded, created.ID).Error; err != nil {
+		t.Fatalf("First: %v", err)
+	}
+	if loaded.Embedding != "[1,2,3]" {
+		t.Fatalf("vector round trip = %q, want [1,2,3]", loaded.Embedding)
+	}
+
+	// The L2 distance operator keeps the statement free of placeholders of its
+	// own. In a B-compatibility database <=> is MySQL's null-safe equality, so
+	// the cosine spelling is shadowed there; <-> is unambiguous.
+	var distance float64
+	if err := db.Raw(`SELECT "embedding" <-> '[1,2,3]' FROM "og_it_vectors" WHERE "id" = ?`,
+		created.ID).Scan(&distance).Error; err != nil {
+		t.Fatalf("distance query: %v", err)
+	}
+	if distance != 0 {
+		t.Fatalf("distance to itself = %v, want 0", distance)
+	}
+
+	caps.reset()
+	if err := db.AutoMigrate(&vectorDocument{}); err != nil {
+		t.Fatalf("second AutoMigrate: %v", err)
+	}
+	for _, statement := range caps.statements() {
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(statement)), "ALTER TABLE") {
+			t.Fatalf("a repeated AutoMigrate emitted %q", statement)
+		}
+	}
 }
