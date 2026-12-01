@@ -267,3 +267,12 @@ func (d *Dialector) Migrator(db *gorm.DB) gorm.Migrator {
 		dialector: d,
 	}
 }
+
+// Compile-time contract checks: a signature change in GORM fails the build here
+// instead of at a caller.
+var (
+	_ gorm.Dialector                     = (*Dialector)(nil)
+	_ gorm.ErrorTranslator               = (*Dialector)(nil)
+	_ gorm.SavePointerDialectorInterface = (*Dialector)(nil)
+	_ gorm.Migrator                      = Migrator{}
+)
