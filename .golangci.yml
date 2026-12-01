@@ -1,0 +1,27 @@
+version: "2"
+
+run:
+  timeout: 10m
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - misspell
+    - revive
+    - unconvert
+    - unparam
+    - goconst
+    - gocyclo
+  exclusions:
+    rules:
+      # Table-driven tests repeat SQL type spellings on purpose; hoisting them
+      # into constants would hide what each row asserts.
+      - path: _test\.go
+        linters:
+          - goconst
+          # Test helpers keep general signatures because each target adds a call.
+          - unparam
