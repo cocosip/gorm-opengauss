@@ -748,3 +748,130 @@ func TestOpenGaussVectorRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// compatibilityMode reports the database compatibility mode recorded at
+// initialization, or "" when it is unknown.
+func compatibilityMode(t *testing.T) string {
+	t.Helper()
+	dialector, ok := db.Dialector.(*opengauss.Dialector)
+	if !ok {
+		t.Fatalf("dialector is %T", db.Dialector)
+	}
+	return dialector.CompatibilityMode()
+}
+
+// TestOpenGaussUpsertCannotReturnInCompatibilityB records a server limitation
+// that no dialect-level workaround can remove: a B-compatibility database
+// rewrites ON CONFLICT into INSERT ... ON DUPLICATE KEY UPDATE internally and
+// then refuses RETURNING, whichever spelling the client sends.
+func TestOpenGaussUpsertCannotReturnInCompatibilityB(t *testing.T) {
+	requireCleanTables(t)
+	if mode := compatibilityMode(t); mode != "B" {
+		t.Skipf("compatibility mode is %q, not B", mode)
+	}
+
+	err := db.Exec(`INSERT INTO "og_it_accounts" ("id", "name") VALUES (1, 'probe')
+		ON CONFLICT ("id") DO UPDATE SET "name" = EXCLUDED."name" RETURNING "id"`).Error
+	if err == nil {
+		t.Fatalf("the server accepted ON CONFLICT ... RETURNING; the documented boundary changed")
+	}
+	if !strings.Contains(err.Error(), "0A000") {
+		t.Fatalf("error = %v, want SQLSTATE 0A000", err)
+	}
+
+	// The dialect's own path executes the upsert without RETURNING, so the row
+	// is written but a generated key cannot be read back.
+	created := account{Name: "upsert-no-key"}
+	if err := db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&created).Error; err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if created.ID != 0 {
+		t.Fatalf("a generated key was populated (%d); the documented limitation changed", created.ID)
+	}
+	var count int64
+	if err := db.Model(&account{}).Where("name = ?", "upsert-no-key").Count(&count).Error; err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("the upsert wrote %d rows, want 1", count)
+	}
+
+	// The documented workaround: read the row back through a unique key.
+	var loaded account
+	if err := db.Where("name = ?", "upsert-no-key").First(&loaded).Error; err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if loaded.ID == 0 {
+		t.Fatalf("the stored row has no id")
+	}
+}
+
+// TestOpenGaussVectorDistanceOperators pins the operators and function forms
+// that work on a vector column, and the one that silently does not.
+func TestOpenGaussVectorDistanceOperators(t *testing.T) {
+	requireDSN(t)
+
+	var vectorTypes int64
+	if err := db.Raw(`SELECT count(*) FROM pg_type WHERE typname = 'vector'`).Scan(&vectorTypes).Error; err != nil {
+		t.Fatalf("pg_type: %v", err)
+	}
+	if vectorTypes == 0 {
+		t.Skip("this server has no vector type")
+	}
+
+	dropTables()
+	if err := db.AutoMigrate(&vectorDocument{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	created := vectorDocument{Embedding: "[1,2,3]"}
+	if err := db.Create(&created).Error; err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	probe := func(expression string) (value, typeName string) {
+		t.Helper()
+		err := db.Raw(`SELECT (`+expression+`)::text, pg_typeof(`+expression+`)::text
+			FROM "og_it_vectors" WHERE "id" = ?`, created.ID).Row().Scan(&value, &typeName)
+		if err != nil {
+			t.Fatalf("%s: %v", expression, err)
+		}
+		return value, typeName
+	}
+
+	cases := []struct {
+		expression string
+		want       string
+	}{
+		{`"embedding" <-> '[1,2,3]'`, "0"},                               // L2 distance
+		{`"embedding" <#> '[1,2,3]'`, "-14"},                             // negative inner product
+		{`l2_distance("embedding", '[1,2,3]')`, "0"},                     // function form
+		{`cosine_distance("embedding", '[1,2,3]')`, "0"},                 // function form
+		{`inner_product("embedding", '[1,2,3]')`, "14"},                  // function form
+		{`vector_negative_inner_product("embedding", '[1,2,3]')`, "-14"}, // function form
+	}
+	for _, testCase := range cases {
+		value, typeName := probe(testCase.expression)
+		if value != testCase.want {
+			t.Fatalf("%s = %s, want %s", testCase.expression, value, testCase.want)
+		}
+		if typeName != "double precision" {
+			t.Fatalf("%s type = %s, want double precision", testCase.expression, typeName)
+		}
+	}
+
+	if compatibilityMode(t) != "B" {
+		// In other modes <=> may be the vector cosine-distance operator; only
+		// the B-mode meaning is asserted here.
+		return
+	}
+	// In a B-compatibility database <=> is MySQL's null-safe equality: it
+	// returns boolean and would sort silently instead of by distance.
+	same, sameType := probe(`"embedding" <=> '[1,2,3]'`)
+	other, otherType := probe(`"embedding" <=> '[3,2,1]'`)
+	if sameType != "boolean" || otherType != "boolean" {
+		t.Fatalf("<=> types = (%s, %s), want boolean", sameType, otherType)
+	}
+	if same == other {
+		t.Fatalf("<=> returned %q for both vectors; the documented boundary changed", same)
+	}
+}
