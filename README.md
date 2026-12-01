@@ -1,51 +1,314 @@
 # gorm-opengauss
 
-An openGauss database driver for [GORM](https://gorm.io), built on
-[go-opengauss](https://github.com/cocosip/go-opengauss) (the `database/sql` driver).
+An openGauss dialector for [GORM](https://gorm.io), built on
+[go-opengauss](https://github.com/cocosip/go-opengauss) (the `database/sql` driver for the native openGauss
+wire protocol).
 
-> **Status: repository skeleton and design only.** No Go code has been written yet. The API shown here is
-> the planned contract from [docs/design.md](docs/design.md); it is not a verified claim until
-> [docs/development.md](docs/development.md) marks the corresponding task `✅` and a live acceptance run is
-> recorded.
+> **Status: M1 implemented and verified live.** The offline suite and a 12-test live acceptance run pass on
+> openGauss 7.0.0 (build 2397a86f) with `datcompatibility = B`, driver v0.1.0 and GORM v1.31.2. The
+> verification matrix in [docs/development.md](docs/development.md) records exactly what has been executed
+> against which target; 6.x/5.x servers and the A/C/PG/D database modes are still M2 work.
 
 ## Requirements
 
 | Item | Baseline |
 | --- | --- |
-| Go | 1.26.0 for the module; CI builds with a 1.27.x toolchain |
+| Go | module `go 1.26.0` |
 | GORM | `gorm.io/gorm` v1.31.2 |
 | Driver | `github.com/cocosip/go-opengauss` v0.1.0 |
-| Server | openGauss 7.x is the first target; 6.x and 5.x are planned acceptance targets |
-| CGO | Not required; the driver is pure Go |
+| Server | openGauss 7.x verified; 6.x and 5.x are M2 acceptance targets |
+| CGO | Not required; both the driver and this dialector are pure Go |
 
-## Intended usage
-
-```go
-import (
-    "gorm.io/gorm"
-    "github.com/cocosip/gorm-opengauss"
-)
-
-dsn := "host=127.0.0.1 port=5432 user=app password=secret dbname=app sslmode=disable"
-
-db, err := gorm.Open(opengauss.Open(dsn), &gorm.Config{})
+```sh
+go get github.com/cocosip/gorm-opengauss
 ```
 
-`sslmode` is passed explicitly on purpose: the underlying driver defaults to `prefer` and never downgrades
-the caller's transport policy.
+If `go get` fails with a checksum-database `404` for the driver version, that version is not in
+`sum.golang.org` yet; install once with `GOSUMDB=off` or `GOPRIVATE=github.com/cocosip/*`. A committed
+`go.sum` means builds and CI do not repeat that lookup.
 
-Planned scope, in short: PostgreSQL-dialect SQL (`$n` placeholders, double-quoted identifiers,
-`INSERT ... RETURNING` for generated keys, native `ON CONFLICT`, `LIMIT`/`OFFSET`, `FOR SHARE`), an
-openGauss-aware Migrator, and SQLSTATE error translation. Known boundaries are listed in
-[docs/design.md](docs/design.md): `bytea` needs the `Bytea` value type, exact decimals and JSON arrive as
-text, and the driver has no `LastInsertId`.
+## Quick start
+
+```go
+package main
+
+import (
+	"log"
+	"time"
+
+	"github.com/cocosip/gorm-opengauss"
+	"gorm.io/gorm"
+)
+
+type User struct {
+	ID        uint64
+	Name      string `gorm:"size:50;not null;uniqueIndex"`
+	Balance   int64  `gorm:"not null;default:0"`
+	Payload   opengauss.Bytea `gorm:"type:bytea"`
+	CreatedAt time.Time
+}
+
+func main() {
+	dsn := "host=127.0.0.1 port=5432 user=app password=secret dbname=app sslmode=disable"
+
+	db, err := gorm.Open(opengauss.Open(dsn), &gorm.Config{TranslateError: true})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := db.AutoMigrate(&User{}); err != nil {
+		log.Fatal(err)
+	}
+
+	user := User{Name: "alice", Payload: opengauss.Bytea{0x00, 0xff}}
+	if err := db.Create(&user).Error; err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("created user %d", user.ID) // populated from INSERT ... RETURNING
+}
+```
+
+`sslmode` is passed explicitly on purpose: the driver defaults to `prefer`, and the dialector never changes
+the caller's transport policy. DSN parameters are the driver's own; unknown keys are rejected by the driver,
+not silently ignored here.
+
+## Configuration
+
+```go
+dialector := opengauss.New(opengauss.Config{
+	DSN:                      dsn,
+	DefaultStringSize:        255,
+	DefaultDatetimePrecision: func() *int { p := 3; return &p }(),
+})
+db, err := gorm.Open(dialector, &gorm.Config{})
+```
+
+| Field | Meaning |
+| --- | --- |
+| `DSN` | Driver DSN (keyword/value or URL). Exactly one of `DSN` and `Conn` is required |
+| `Conn` | Existing `gorm.ConnPool`. Never closed, wrapped or modified by the dialector |
+| `CompatibilityMode` | `A`, `B`, `C`, `PG` or `D`. Empty means "detect" for an internal pool or an `*sql.DB`; for any other pool it means unknown |
+| `DefaultStringSize` | Column length for strings without a `size` tag. `0` emits `text` |
+| `DefaultDatetimePrecision` | Timestamp fractional precision; `nil` means microseconds (6) |
+| `DisableDatetimePrecision` | Emit `timestamptz` without a precision |
+| `SkipInitializeWithVersion` | Skip the startup probe entirely (no version, no compatibility-mode read) |
+| `ServerVersion` | Supply the release (`"7.0.0"` or a full banner) instead of reading it |
+
+`Open` and `New` perform no networking: configuration and DSN errors surface from `gorm.Open` like any other
+initialization error.
+
+## Server version and compatibility mode
+
+The dialector reads the release and the database compatibility mode at startup and exposes them for
+diagnostics:
+
+```go
+dialector := opengauss.Open(dsn).(*opengauss.Dialector)
+// after gorm.Open
+dialector.ServerVersion()     // "7.0.0", or "" when not read
+dialector.CompatibilityMode() // "B", or "" when unknown
+```
+
+The mode matters because a **B-compatibility database (dolphin/MySQL mode) rejects `INSERT … ON CONFLICT`**
+with SQLSTATE `0A000`. In that mode the dialector emits MySQL's `ON DUPLICATE KEY UPDATE` instead (see
+[Upsert](#upsert)). Any other mode, or an unknown mode, uses the standard `ON CONFLICT` form.
+
+Reading the mode is a server round trip. With `SkipInitializeWithVersion: true`, or when `Conn` is not an
+`*sql.DB` (for example a transaction), pass `CompatibilityMode`/`ServerVersion` yourself if you need the
+B-mode behavior — otherwise upserts are sent in the standard form and the server rejects them loudly.
+
+## Identifiers
+
+Every identifier is double-quoted, so `UserProfile` styled names, reserved words and mixed case all work.
+GORM's naming strategy turns `UserProfile` into the table `user_profiles` and the column `user_profile`;
+because the identifier is quoted, the generated name is used exactly as written. Input that is already
+quoted (`"x"`, `` `x` ``, `[x]`) is passed through rather than quoted twice.
+
+openGauss truncates identifiers at `NAMEDATALEN-1` = 63 bytes. When no naming strategy is supplied, the
+dialector installs `schema.NamingStrategy{IdentifierMaxLength: 63}`, so long names are truncated in Go —
+consistently — instead of silently by the server. A strategy you supply is never replaced; a zero
+`IdentifierMaxLength` on it is filled in with 63.
+
+## Using an existing pool
+
+```go
+sqlDB, err := sql.OpenDB(connector) // or sql.Open(...) with another driver wrapper
+db, err := gorm.Open(opengauss.New(opengauss.Config{Conn: sqlDB}), &gorm.Config{})
+```
+
+The pool is used as-is: it is never closed, never reconfigured, and a failed `gorm.Open` leaves it usable. An
+`*sql.DB` is probed once for the version and the compatibility mode; any other `gorm.ConnPool` is not probed
+and stays untouched.
+
+## Models and data types
+
+| Go type | Column | Notes |
+| --- | --- | --- |
+| `bool` | `boolean` | |
+| `int8`/`int16` | `smallint` | widths follow the Go type, as in `gorm.io/driver/postgres` |
+| `int32` | `integer` | |
+| `int`, `int64` | `bigint` | |
+| `uint8` | `smallint` | an unsigned width is one bit wider |
+| `uint16` | `integer` | |
+| `uint32` | `bigint` | |
+| `uint64` | `numeric(20,0)` | exact; see the boundary note below |
+| auto-increment key | `smallserial`/`serial`/`bigserial` | an auto-increment `uint64` is `bigserial` and caps at 2^63-1 |
+| `float32`, `float64` | `double precision` | a declared `precision` tag emits `numeric(p[,s])` instead |
+| `string` with `size:n` | `varchar(n)` | `DefaultStringSize`, else `text` |
+| `time.Time` | `timestamptz(6)` | `precision` tag, then `DefaultDatetimePrecision`, then 6 |
+| `[]byte` | `bytea` | write through `Bytea` (below) |
+| custom tag | verbatim | `gorm:"type:nvarchar2(20)"` is passed through |
+
+Two boundaries are worth knowing before they surprise you:
+
+- **`uint64` above `MaxInt64`.** `database/sql`'s default converter rejects such a value
+  (`uint64 values with high bit set are not supported`). The dialector sends it as decimal text, which the
+  server converts to `numeric`; the `18446744073709551615` boundary is covered by the live suite.
+- **`numeric`, JSON, UUID, interval and array values arrive as text.** Scan them into `string`,
+  `json.RawMessage` or a caller scanner. A `float64` scan works but loses exactness.
+
+## `bytea` needs `Bytea`
+
+The driver sends a `[]byte` parameter as text, so raw binary either fails (`SQLSTATE 22021` for invalid
+UTF-8) or is mangled. Use the shipped value type:
+
+```go
+type Document struct {
+	ID      uint64
+	Content opengauss.Bytea `gorm:"type:bytea"`
+}
+
+doc := Document{Content: opengauss.Bytea{0x00, 0xff, 0x41}}
+db.Create(&doc)
+```
+
+`Bytea.Value()` writes the `\x`-hex text form, and `Bytea.Scan` accepts that form, `[]byte`, and other text.
+A `nil` slice is `NULL`; an empty non-nil slice is an empty `bytea`. JSON, UUID text and raw SQL fragments
+must not be wrapped: a blanket `[]byte` rewrite would corrupt them.
+
+## Placeholders and the `?` operator
+
+The dialector emits `$n` placeholders. Never write a literal `?` that is meant as a PostgreSQL/JSONB
+operator: GORM treats every `?` in a clause as a placeholder. Use the function form or a
+parameter-free expression instead:
+
+```go
+db.Where("jsonb_exists(payload, ?)", "key") // fine
+db.Where("payload->>'a' = ?", "1")          // fine, no ? operator
+db.Where("payload ? ?", "key")              // broken: both characters are placeholders
+```
+
+## Create, generated keys and associations
+
+There is no `LastInsertId`; keys come from `INSERT … RETURNING`, exactly as with
+`gorm.io/driver/postgres`:
+
+- single and batch `Create` populate keys, and batch order is preserved;
+- an association's parent key is populated before the foreign-key rows are written;
+- `Save` of a struct whose key is zero uses `Create`; a slice always uses an upsert.
+
+`CreateClauses` are `[INSERT, VALUES, ON CONFLICT, RETURNING]`; `Update` and `Delete` keep GORM's defaults.
+
+## Upsert
+
+The standard form is GORM's own `clause.OnConflict`:
+
+```go
+db.Clauses(clause.OnConflict{
+	Columns:   []clause.Column{{Name: "id"}},
+	DoUpdates: clause.AssignmentColumns([]string{"balance"}),
+}).Create(&user)
+
+db.Clauses(clause.OnConflict{DoNothing: true}).Create(&user)
+```
+
+In a B-compatibility database the dialector rewrites that clause into `ON DUPLICATE KEY UPDATE`:
+
+| `clause.OnConflict` | B-mode SQL |
+| --- | --- |
+| `DoUpdates` / `UpdateAll` | `ON DUPLICATE KEY UPDATE "col"=VALUES("col")` |
+| `DoNothing` | `ON DUPLICATE KEY UPDATE "id"="id"` |
+| `Columns` | accepted and ignored: the MySQL form has no conflict target |
+| `Where`, `TargetWhere`, `OnConstraint` | **rejected** with `errUpsertUnsupported`, never half-rewritten |
+
+Two B-mode limitations come from the server, not from this package:
+
+1. `RETURNING` is rejected on `INSERT … ON DUPLICATE KEY UPDATE` (SQLSTATE `0A000`), so the dialector drops
+   it. `Save` of rows that already carry their key works; an upsert that relies on a generated key leaves it
+   unset. Use `Create` when a new key is needed.
+2. `INSERT IGNORE` cannot be produced from a clause builder, so `DoNothing` uses the self-assignment form.
+
+## `AutoMigrate` and the Migrator
+
+The Migrator embeds GORM's generic one and overrides the parts that are MySQL-shaped or that the driver
+reports incompletely:
+
+- `ColumnTypes` reads `information_schema.columns` plus `format_type` and `pg_description`, then merges
+  `table_constraints`/`key_column_usage` — nullability, defaults, primary key, unique and comments are all
+  available;
+- `HasTable`, `GetTables`, `HasColumn`, `HasConstraint`, `HasIndex` (`pg_indexes`), `GetIndexes`
+  (`pg_index`), `DropIndex`, `RenameIndex` and `TableType` use openGauss catalogs;
+- column comments are emitted as `COMMENT ON COLUMN` because there is no inline comment syntax;
+- a repeated `AutoMigrate` emits no `ALTER`: the diff normalizes `format_type` spellings, compares precision
+  only when the model declares one, and skips primary keys.
+
+Known catalog quirk: openGauss records **every boolean literal column default as the text `false`**
+(`DEFAULT true` and `DEFAULT 'true'` included), while applying the correct value on insert. The migrator
+therefore does not compare boolean literal defaults; change one with manual DDL if needed. Expression
+defaults such as `DEFAULT (1 = 1)` are recorded faithfully and are compared.
+
+## Errors
+
+`gorm.Open(..., &gorm.Config{TranslateError: true})` maps SQLSTATE values to GORM sentinels:
+
+| SQLSTATE | GORM error |
+| --- | --- |
+| `23505` unique violation | `gorm.ErrDuplicatedKey` |
+| `23503` foreign-key violation | `gorm.ErrForeignKeyViolated` |
+| `23514` check violation | `gorm.ErrCheckConstraintViolated` |
+
+Everything else — including not-null (`23502`) and non-driver errors — is returned unchanged. Nothing is
+matched by message text, and a failed transaction is never retried.
+
+## Transactions and savepoints
+
+`db.Transaction` nesting works through `SAVEPOINT`/`ROLLBACK TO SAVEPOINT`, which the dialector implements:
+
+```go
+err := db.Transaction(func(tx *gorm.DB) error {
+	if err := tx.Create(&order).Error; err != nil {
+		return err
+	}
+	if err := tx.SavePoint("after_order").Error; err != nil {
+		return err
+	}
+	if err := tx.Create(&orderLine).Error; err != nil {
+		return err
+	}
+	return tx.RollbackTo("after_order").Error
+})
+```
+
+## Testing
+
+```sh
+go build ./... && go vet ./... && go test ./... -count=1
+golangci-lint run --build-tags=integration ./...
+go test -tags=integration ./... -run '^$'   # compile the live suite
+
+# live acceptance (never committed; the suite skips without a DSN)
+OPENGAUSS_DSN="host=127.0.0.1 port=5432 user=app password=secret dbname=app sslmode=disable" \
+  go test -tags=integration ./tests/integration -count=1
+```
+
+A missing `OPENGAUSS_DSN` is a skip, never a pass. Recorded results live in
+[docs/development.md](docs/development.md).
 
 ## Documentation
 
 - [Design](docs/design.md): driver capability boundaries, `Initialize`, SQL generation, type mapping,
   Migrator, error translation, CI/CD, milestones, risks
 - [Development plan and progress](docs/development.md): tasks, dependencies, acceptance status, and the
-  verification matrix that records what has actually passed against a live server
+  verification matrix of what has actually passed against a live server
 - `docs/compatibility.md`: feature × server version × compatibility mode matrix (planned, task G52)
 
 ## License

@@ -106,6 +106,8 @@ type Config struct {
     DSN  string        // driver DSN: keyword/value or URL; required unless Conn is set
     Conn gorm.ConnPool // external pool; mutually exclusive with DSN
 
+    CompatibilityMode string // A, B, C, PG or D; empty = detect (internal pool or *sql.DB) / unknown
+
     DefaultStringSize        uint // 0 → text
     DefaultDatetimePrecision *int // nil → 6 (openGauss TIMESTAMP/TIMESTAMPTZ max precision)
     DisableDatetimePrecision bool // emit timestamptz without a precision
@@ -137,10 +139,12 @@ Rules:
    from `Initialize`.
 2. **Driver validation is not relaxed.** Unknown DSN parameters, invalid `sslmode`/`target_session_attrs`
    and missing credentials stay errors; the dialect adds no DSN keys and rewrites none.
-3. **No mode input.** The dialect does not accept a database compatibility mode: the SQL it emits is the
-   PostgreSQL dialect that openGauss accepts in every compatibility mode, and a database's mode is a
-   server property that cannot be used to justify different SQL. Mode-dependent server semantics
-   (A-mode empty-string-as-NULL, B-mode `numeric` rounding) are documented boundaries, not emulated.
+3. **The mode is read, not assumed.** A database's compatibility mode is a server property, so
+   `Initialize` reads `datcompatibility` from `pg_database` (and `CompatibilityMode` can supply it instead).
+   Exactly one behavior depends on it: a B database rejects `INSERT … ON CONFLICT` and needs the MySQL upsert
+   form (§5.6), so the builder is installed there and nowhere else. Every other mode accepts the PostgreSQL
+   dialect this package emits. Mode-dependent semantics the dialect cannot emulate (A-mode
+   empty-string-as-NULL, B-mode bare-`numeric` rounding) stay documented boundaries.
 4. **External `Conn`.** Never modified, wrapped or closed by the dialect. Because the driver cannot be
    asked for metadata through an arbitrary `gorm.ConnPool`, the caller must supply `ServerVersion` or
    accept one `SELECT version()` probe (or skip probing and leave the version unknown).
@@ -390,9 +394,11 @@ openGauss-specific types are reachable through the `type:` tag and stay text-val
 - **JSON, UUID, intervals, arrays, enums, domains** are text; use `string`, `[]byte` (with a `type:jsonb`
   tag and the caveat above), `json.RawMessage`, or a caller scanner. The driver does not name user-defined,
   domain or enum types through `DatabaseTypeName`, and AutoMigrate never creates them.
-- **Vectors** bind and scan as text (`'[1,2,3]'`); `vector_types=auto` makes the driver name the OID for
-  6.x extension installs, and 7.x kernel types are named without a probe. `gorm:"type:vector(3)"` is a
-  passthrough like any other tag.
+- **Vectors** bind and scan as text (`'[1,2,3]'`, verified live on 7.0.0); `vector_types=auto` makes the
+  driver name the OID for 6.x extension installs, and 7.x kernel types are named without a probe.
+  `gorm:"type:vector(3)"` is a passthrough like any other tag, and a repeated `AutoMigrate` leaves the column
+  alone. One query-writing caveat: in a B-compatibility database `<=>` is MySQL's null-safe equality, so the
+  cosine-distance spelling is shadowed; use `<->` (verified live) or `jsonb`-style function forms.
 - **Time** needs no option: the driver decodes `date`/`timestamp`/`timestamptz` to `time.Time` and encodes
   parameters with a zone offset. There is no `ParseTime` setting to get wrong.
 - **Empty string in an A-compatibility database equals NULL.** That is server semantics; the dialect does

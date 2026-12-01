@@ -3,9 +3,8 @@
 This document defines the development tasks derived from [design.md](design.md). The **Status** column
 tracks progress directly; this file is the single source of truth for "what is done".
 
-**Current progress: 24 / 27 completed, 1 in progress (G22), 2 not started, 0 blocked. Next: finish G22
-(vector text round trip and a recorded run against a second target), then G23 (README usage
-documentation).**
+**Current progress: 21 / 27 completed, 0 in progress, 6 not started, 0 blocked. Next: the M2 matrix
+(G30, G31, G33), which needs 6.x/5.x servers and the A/C/PG/D databases, then the optional M3 tasks.**
 
 The package is implemented and verified: `dialect.go`, `datatype.go`, `bytea.go`, `upsert.go`,
 `error_translator.go`, `migrator.go`, `version.go` and `opengauss.go`, plus an offline suite and the live
@@ -14,7 +13,7 @@ integration suite in `tests/integration`. Offline verification (`go build`, `go 
 
 **Recorded live run (M1 acceptance):** openGauss **7.0.0 build 2397a86f**, database `risdb`,
 `datcompatibility = B`, driver `github.com/cocosip/go-opengauss` **v0.1.0**, `gorm.io/gorm` **v1.31.2**,
-12 integration tests, 12 pass, 0 fail, 0 skip. Run with
+13 integration tests, 13 pass, 0 fail, 0 skip. Run with
 `go test -tags=integration ./tests/integration -count=1`. The B-mode boundaries this run proved are
 recorded in design.md §5.5, §5.6 and §7 (R15–R17).
 
@@ -45,7 +44,7 @@ Driver dependency is the published `github.com/cocosip/go-opengauss` **v0.1.0** 
 | Phase | Goal | Design sections | Status |
 | --- | --- | --- | --- |
 | M0 | Repository skeleton: module, docs, CI/CD, lint, gitignore, license | §2, §12, §15 | ✅ |
-| M1 | **Fully usable dialect on openGauss 7.x** (first usable release) | §3–§9, §11 | ◐ |
+| M1 | **Fully usable dialect on openGauss 7.x** (first usable release) | §3–§9, §11 | ✅ |
 | M2 | Version and compatibility-mode matrix: 6.x/5.x, A/B/C/PG/D databases | §6.2, §7, §9 | ☐ |
 | M3 | Extension bridge, acceptance runner, compatibility matrix | §10, §13 | ☐ |
 
@@ -97,8 +96,8 @@ Driver dependency is the published `github.com/cocosip/go-opengauss` **v0.1.0** 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
 | G21 | Offline suite | Unit and DryRun tests for G10–G20 using only real configuration paths (external `Conn` with `SkipInitializeWithVersion`, recording pool); failure paths through `gorm.Open`; no test requires a database (design.md §11.1–§11.3) | G10–G20 | `go test ./... -count=1` passes with no DSN set; `golangci-lint run --build-tags=integration ./...` reports zero issues | ✅ |
-| G22 | Integration suite and live acceptance | Build tag `integration`, `OPENGAUSS_DSN`: CRUD, associations, transactions/savepoints, `AutoMigrate` twice, generated keys (single/batch/`Save`), upsert update and do-nothing, pagination, locking, type round trips (`uint64` boundary, `Bytea` with NUL and `0xff`, `numeric` into `float64`/`string`, `jsonb`, `vector` text), error translation; functions named `TestOpenGauss…` | G11–G20 | **Live run recorded**: server build, database compatibility mode, driver and GORM versions, pass/fail/skip counts. CI compiles the suite only; a missing DSN is a skip, not a pass. Live run recorded: 12 tests, all pass. Remaining: `vector` text round trip, and `Save(&slice)` of new rows cannot read keys back in B mode (R15) | ◐ |
-| G23 | Usage documentation | README: DSN and `sslmode` default, version probe and `SkipInitializeWithVersion`, identifier case and the 63-byte limit, `bytea` requires `Bytea`, text-valued decimals/JSON/vectors, the `?`/JSONB-operator workaround, upsert and B-mode boundaries, external pool prerequisites, `TranslateError`, no `LastInsertId` | G21, G22 | Review passes; every claim backed by a passing test or a recorded acceptance run | ☐ |
+| G22 | Integration suite and live acceptance | Build tag `integration`, `OPENGAUSS_DSN`: CRUD, associations, transactions/savepoints, `AutoMigrate` twice, generated keys (single/batch/`Save`), upsert update and do-nothing, pagination, locking, type round trips (`uint64` boundary, `Bytea` with NUL and `0xff`, `numeric` into `float64`/`string`, `jsonb`, `vector` text), error translation; functions named `TestOpenGauss…` | G11–G20 | **Live run recorded**: server build, database compatibility mode, driver and GORM versions, pass/fail/skip counts. CI compiles the suite only; a missing DSN is a skip, not a pass. Live run recorded: 13 tests, all pass, including the `vector` text round trip and the `<=>`/`<->` B-mode boundary. A `Save(&slice)` of new rows cannot read keys back in B mode (R15) | ✅ |
+| G23 | Usage documentation | README: DSN and `sslmode` default, version probe and `SkipInitializeWithVersion`, identifier case and the 63-byte limit, `bytea` requires `Bytea`, text-valued decimals/JSON/vectors, the `?`/JSONB-operator workaround, upsert and B-mode boundaries, external pool prerequisites, `TranslateError`, no `LastInsertId` | G21, G22 | Review passes; every claim backed by a passing test or a recorded acceptance run | ✅ |
 
 ---
 
@@ -155,7 +154,7 @@ columns are M2 targets (G30). A cell is only `✅` for the mode it was executed 
 | Error translation (`23505`/`23503`/`23514`) | ✅ | ☐ | ☐ | ✅ | G20 |
 | `uint64` boundary (`numeric(20,0)`) | ✅ | ☐ | ☐ | ✅ | G15, G22 |
 | Text-valued `numeric`/`jsonb` scans | ✅ | ☐ | ☐ | ✅ | G15, G22 |
-| `vector` text round trip | ☐ | ☐ | ☐ | ☐ | G15, G22 |
+| `vector` text round trip | ✅ | ☐ | ☐ | ✅ | G15, G22 |
 | Empty string vs NULL (A-mode semantics) | — | — | — | ☐ | G31 |
 
 ---
