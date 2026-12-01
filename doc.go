@@ -13,10 +13,13 @@
 // INSERT ... ON CONFLICT with SQLSTATE 0A000, so the dialect emits MySQL's
 // ON DUPLICATE KEY UPDATE there instead.
 //
-// The same server also rejects RETURNING on that statement form, so an upsert in
-// a B database cannot read back database-generated values: Save of rows that
-// already carry their key works, but an upsert that relies on a generated key
-// leaves it unset. Use Create for rows that need a key.
+// The same server rejects RETURNING on any upsert: it rewrites ON CONFLICT into
+// that statement form internally, so the standard spelling fails the same way
+// and no syntax-level workaround exists. In a B database an upsert therefore
+// cannot read back database-generated values: Save of rows that already carry
+// their key works, but an upsert that relies on a generated key leaves it unset.
+// Use Create for rows that need a key, or read the row back through a unique key
+// after the upsert (docs/design.md §5.6).
 //
 // # Values
 //

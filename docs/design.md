@@ -290,11 +290,13 @@ GORM uses `RETURNING` when the dialect lists it in `CreateClauses`:
   `clause.Returning` contract for them, and adding it would change `RowsAffected` handling for no benefit.
   Enhancements are M3 at most.
 - **B-compatibility boundary (verified live on 7.0.0, build 2397a86f):** the server rejects `RETURNING`
-  on `INSERT … ON DUPLICATE KEY UPDATE` with SQLSTATE `0A000` ("RETURNING clause is not yet supported
-  whithin INSERT ON DUPLICATE KEY UPDATE statement"). The B-mode conflict builder therefore drops the
-  `RETURNING` clause before it is built, which keeps the statement valid and makes GORM use the execute
-  path, so `RowsAffected` stays correct. The unavoidable consequence is documented in §5.6: an upsert in a
-  B database cannot read database-generated values back.
+  on any upsert. It rewrites `INSERT … ON CONFLICT … DO UPDATE` into `INSERT … ON DUPLICATE KEY UPDATE`
+  internally and then refuses the clause with SQLSTATE `0A000` — "RETURNING clause is not yet supported
+  whithin INSERT ON DUPLICATE KEY UPDATE statement" — so the standard spelling fails exactly like the MySQL
+  one, and no syntax-level escape exists (both spellings are recorded by the live suite). The B-mode conflict
+  builder therefore drops the `RETURNING` clause before it is built, which keeps the statement valid and
+  makes GORM use the execute path, so `RowsAffected` stays correct. The unavoidable consequence is
+  documented in §5.6: an upsert in a B database cannot read database-generated values back.
 
 ### 5.6 Upsert
 
@@ -319,12 +321,25 @@ deliberately narrow, because a half-rewritten conflict clause is worse than a re
   `errUpsertUnsupported` instead of dropping them. The statement is never sent.
 - `RETURNING` is dropped, because the server rejects the combination (§5.5). `Save` of rows that already
   carry their key is unaffected; an upsert that relies on a generated key leaves it unset. That is a
-  server limitation, recorded in R15, not an emulation choice.
+  server limitation, recorded in R15, not an emulation choice. Switching to the standard `ON CONFLICT`
+  spelling does not help: the server rewrites it to the same statement before rejecting `RETURNING`, which
+  the live suite records for both spellings.
 
 For every other mode the dialect registers no builder and **emits the statement and lets the server judge
 it** rather than gating on the version banner: a rejected upsert fails before any row is written, and the
 banner is a weak signal (`server_version` is a hard-coded `9.2.4`; forks such as MogDB report their own
 product).
+
+Application-side patterns for a B database, where an upsert cannot return a generated key:
+
+- **Write, then read.** Execute the upsert (`OnConflict{UpdateAll}` or `DoUpdates`) and fetch the row again
+  through a unique key. `Save` of rows that already carry their key is this pattern with the key known.
+- **Update, then insert.** Run `Model(...).Where(...).Updates(...)` and call `Create` only when
+  `RowsAffected == 0`. This keeps `RETURNING` for the insert and therefore populates the key, at the cost of
+  one extra statement on an insert path.
+
+Both are recorded in the README, because they are the only correct options: the server offers no statement
+that both upserts and returns.
 
 ---
 
@@ -397,8 +412,15 @@ openGauss-specific types are reachable through the `type:` tag and stay text-val
 - **Vectors** bind and scan as text (`'[1,2,3]'`, verified live on 7.0.0); `vector_types=auto` makes the
   driver name the OID for 6.x extension installs, and 7.x kernel types are named without a probe.
   `gorm:"type:vector(3)"` is a passthrough like any other tag, and a repeated `AutoMigrate` leaves the column
-  alone. One query-writing caveat: in a B-compatibility database `<=>` is MySQL's null-safe equality, so the
-  cosine-distance spelling is shadowed; use `<->` (verified live) or `jsonb`-style function forms.
+  alone.
+- **A vector distance spelled `<=>` fails silently in a B database.** There `<=>` is MySQL's null-safe
+  equality, so it returns `boolean` (`pg_typeof` = boolean; identical vectors give true, different vectors
+  give false — both verified live). `ORDER BY embedding <=> $1` therefore sorts by a boolean and returns the
+  wrong rows **without any error**, which is more dangerous than a rejection. Verified alternatives: `ORDER BY
+  embedding <-> $1` (L2, distance 0 for an identical vector), `embedding <#> $1` (negative inner product:
+  `[1,2,3]·[1,2,3]=14` comes back as `-14`, so order ascending for the largest inner product), and the
+  function forms `l2_distance`, `cosine_distance`, `inner_product`, `vector_negative_inner_product`. All of
+  them are pinned by a live test.
 - **Time** needs no option: the driver decodes `date`/`timestamp`/`timestamptz` to `time.Time` and encodes
   parameters with a zone offset. There is no `ParseTime` setting to get wrong.
 - **Empty string in an A-compatibility database equals NULL.** That is server semantics; the dialect does
@@ -613,9 +635,9 @@ Rules:
 | R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion` (the surface this dialect touches), and re-run the whole matrix on every upgrade — v0.1.1 → v0.1.2 was re-verified live |
 | R13 | A lost `COMMIT` answer has an unknown outcome | Never retried; documented; error translation returns the driver error unchanged |
 | R14 | Users expect dolphin, CE, logical replication or oGRAC support | Named explicitly as non-goals (§1.3); no partial or guessed support |
-| R15 | A B-compatibility database rejects `RETURNING` on `INSERT … ON DUPLICATE KEY UPDATE` (SQLSTATE `0A000`, live) | The B-mode conflict builder drops `RETURNING` (§5.5); the dialect reads back no generated value for an upsert, `RowsAffected` stays correct, and `Save` of rows that carry their key is unaffected. Reported upstream, not emulated |
+| R15 | A B-compatibility database rejects `RETURNING` on **any** upsert (SQLSTATE `0A000`, live for both `ON DUPLICATE KEY UPDATE` and `ON CONFLICT`, which the server rewrites internally) | The B-mode conflict builder drops `RETURNING` (§5.5); the dialect reads back no generated value for an upsert, `RowsAffected` stays correct, and `Save` of rows that carry their key is unaffected. There is no syntax-level workaround; §5.6 records the only two correct application patterns (write-then-read, update-then-insert). Reported upstream, not emulated |
 | R16 | A boolean literal column default is recorded as the text `false` whatever its value (live, `pg_get_expr` and `column_default`) | Report the declared default for that unresolved literal (§7) so AutoMigrate is stable; a real default change on a boolean column needs manual DDL. Reported upstream |
-| R17 | `database/sql` rejects a `uint64` above `MaxInt64` before the driver sees it | **Resolved in driver v0.1.2**: a `driver.NamedValueChecker` on the connection and the statement sends that value as decimal text (§6.2). The dialect had a temporary `BindVarTo` rewrite for v0.1.0 and removed it; the `18446744073709551615` boundary is covered by the live suite on v0.1.2 |
+| R18 | In a B database `<=>` is MySQL's null-safe equality, so a vector cosine distance written that way returns a boolean and sorts silently wrong | Document the verified alternatives (`<->`, `<#>`, the four distance functions) in §6.2 and the README, and pin every one of them with a live test that also proves `<=>` returns boolean there | **Resolved in driver v0.1.2**: a `driver.NamedValueChecker` on the connection and the statement sends that value as decimal text (§6.2). The dialect had a temporary `BindVarTo` rewrite for v0.1.0 and removed it; the `18446744073709551615` boundary is covered by the live suite on v0.1.2 |
 
 ---
 

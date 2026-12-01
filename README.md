@@ -186,6 +186,28 @@ db.Create(&doc)
 A `nil` slice is `NULL`; an empty non-nil slice is an empty `bytea`. JSON, UUID text and raw SQL fragments
 must not be wrapped: a blanket `[]byte` rewrite would corrupt them.
 
+## Vector columns
+
+A `vector` column is a passthrough type: `gorm:"type:vector(3)"` is written as given, values travel as
+text (`[1,2,3]`) and scan into `string` (or a scanner of your own). `AutoMigrate` does not touch an
+existing vector column.
+
+Distance has one silent trap. In a B-compatibility database `<=>` is MySQL's null-safe equality, so
+`ORDER BY embedding <=> $1` does **not** fail: it returns a `boolean` and sorts by it, which returns the
+wrong rows with no error at all (verified: identical vectors give `true`, different vectors `false`).
+Use one of these instead — all verified on openGauss 7.0.0:
+
+| Need | Expression |
+| --- | --- |
+| L2 distance | `ORDER BY embedding <-> $1` |
+| Largest inner product | `ORDER BY embedding <#> $1` (negative inner product: 14 comes back as `-14`) |
+| Cosine distance | `cosine_distance(embedding, $1)` |
+| L2 distance (function) | `l2_distance(embedding, $1)` |
+| Inner product | `inner_product(embedding, $1)` |
+| Negative inner product | `vector_negative_inner_product(embedding, $1)` |
+
+In an A, C, PG or D database `<=>` is not shadowed, but the expressions above work there too, so they are
+the portable choice. See design.md §6.2.
 ## Placeholders and the `?` operator
 
 The dialector emits `$n` placeholders. Never write a literal `?` that is meant as a PostgreSQL/JSONB
@@ -233,9 +255,24 @@ In a B-compatibility database the dialector rewrites that clause into `ON DUPLIC
 
 Two B-mode limitations come from the server, not from this package:
 
-1. `RETURNING` is rejected on `INSERT … ON DUPLICATE KEY UPDATE` (SQLSTATE `0A000`), so the dialector drops
-   it. `Save` of rows that already carry their key works; an upsert that relies on a generated key leaves it
-   unset. Use `Create` when a new key is needed.
+1. **No upsert can return a value.** The server rejects `RETURNING` on `INSERT … ON DUPLICATE KEY UPDATE`
+   (SQLSTATE `0A000`), and it rewrites the PostgreSQL `ON CONFLICT` spelling into the same statement before
+   rejecting it, so switching syntax does not help. The dialector drops `RETURNING`; `Save` of rows that
+   already carry their key works, and an upsert that relies on a generated key leaves it unset. Two correct
+   patterns exist:
+
+   ```go
+   // Write, then read: the upsert never sees the key, a follow-up query fills it.
+   db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&row)
+   db.Where("name = ?", row.Name).First(&row)
+
+   // Update, then insert when nothing matched: the insert keeps RETURNING.
+   result := db.Model(&Row{}).Where("name = ?", row.Name).Updates(&row)
+   if result.RowsAffected == 0 {
+       db.Create(&row)
+   }
+   ```
+
 2. `INSERT IGNORE` cannot be produced from a clause builder, so `DoNothing` uses the self-assignment form.
 
 ## `AutoMigrate` and the Migrator
