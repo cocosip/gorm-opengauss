@@ -50,20 +50,19 @@ func TestBindVarToNumbersPlaceholders(t *testing.T) {
 	}
 }
 
-func TestBindVarToSendsLargeUint64AsText(t *testing.T) {
+// Argument conversion is the driver's job: since v0.1.2 it accepts a uint64
+// above MaxInt64 itself, so the dialector must not rewrite the value.
+func TestBindVarToLeavesArgumentsUntouched(t *testing.T) {
 	dialector := &Dialector{Config: &Config{}}
 	var builder strings.Builder
 
 	stmt := &gorm.Statement{Vars: []interface{}{uint64(math.MaxUint64)}}
 	dialector.BindVarTo(&builder, stmt, uint64(math.MaxUint64))
-	if got, want := stmt.Vars[0], "18446744073709551615"; got != want {
-		t.Fatalf("bound value = %v, want %v", got, want)
+	if got, want := stmt.Vars[0], uint64(math.MaxUint64); got != want {
+		t.Fatalf("BindVarTo rewrote the argument to %v", got)
 	}
-
-	small := &gorm.Statement{Vars: []interface{}{uint64(7)}}
-	dialector.BindVarTo(&builder, small, uint64(7))
-	if got, want := small.Vars[0], uint64(7); got != want {
-		t.Fatalf("a value that fits was rewritten: %v", got)
+	if got, want := builder.String(), "$1"; got != want {
+		t.Fatalf("placeholder = %q, want %q", got, want)
 	}
 }
 

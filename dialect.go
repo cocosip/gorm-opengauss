@@ -1,7 +1,6 @@
 package opengauss
 
 import (
-	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -60,17 +59,9 @@ func isQuotedIdentifier(s string) bool {
 // placeholders itself. GORM appends to stmt.Vars before calling this, so the
 // length is the 1-based placeholder number.
 func (d *Dialector) BindVarTo(writer clause.Writer, stmt *gorm.Statement, _ interface{}) {
-	// database/sql's default converter rejects a uint64 above MaxInt64 with
-	// "uint64 values with high bit set are not supported", which reaches the
-	// driver as an argument error. Sending the value as decimal text makes the
-	// server convert it to numeric, which is exactly how uint64 columns are
-	// declared.
-	if last := len(stmt.Vars) - 1; last >= 0 {
-		if value, ok := stmt.Vars[last].(uint64); ok && value > math.MaxInt64 {
-			stmt.Vars[last] = strconv.FormatUint(value, 10)
-		}
-	}
-
+	// Values are bound untouched: argument conversion belongs to the driver,
+	// which since v0.1.2 accepts a uint64 above MaxInt64 and sends it as decimal
+	// text (see docs/design.md §6.2).
 	_ = writer.WriteByte('$')
 	_, _ = writer.WriteString(strconv.Itoa(len(stmt.Vars)))
 }

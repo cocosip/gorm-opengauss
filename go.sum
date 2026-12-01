@@ -1,5 +1,5 @@
-github.com/cocosip/go-opengauss v0.1.0 h1:X2PQ2c+1arDl9NfdajHXnYayIaBUzwft4IhocrSYIrw=
-github.com/cocosip/go-opengauss v0.1.0/go.mod h1:KdjbyyIXNCZtSbf0lEIfnWO7BvgCuhcI5UUHumlOVy4=
+github.com/cocosip/go-opengauss v0.1.2 h1:mifsqXHliVPV73/QCanOA34xyDTgy3k22qAssME5Qsw=
+github.com/cocosip/go-opengauss v0.1.2/go.mod h1:KdjbyyIXNCZtSbf0lEIfnWO7BvgCuhcI5UUHumlOVy4=
 github.com/jinzhu/inflection v1.0.0 h1:K317FqzuhWc8YvSVlFMCCUb36O/S9MCKRDI7QkRKD/E=
 github.com/jinzhu/inflection v1.0.0/go.mod h1:h+uFLlag+Qp1Va5pdKtLDYj+kHp5pxUVkryuEj+Srlc=
 github.com/jinzhu/now v1.1.5 h1:/o9tlHleP7gOFmsnYNz3RGnqzefHA47wQpKrrdTIwXQ=
