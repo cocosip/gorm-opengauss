@@ -1,0 +1,649 @@
+package opengauss
+
+import (
+	"database/sql"
+	"fmt"
+	"reflect"
+	"strings"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/migrator"
+	"gorm.io/gorm/schema"
+)
+
+// Migrator implements gorm.Migrator for openGauss. The generic migrator is
+// reused where it is already PostgreSQL-shaped: column DDL, constraints, index
+// creation and the AutoMigrate diff. The overrides below replace the helpers
+// that the generic implementation spells for MySQL, and the catalog queries that
+// must read openGauss' own system views.
+type Migrator struct {
+	migrator.Migrator
+	dialector *Dialector
+}
+
+func migratorBase(db *gorm.DB, dialector *Dialector) migrator.Migrator {
+	return migrator.Migrator{Config: migrator.Config{
+		DB:                          db,
+		Dialector:                   dialector,
+		CreateIndexAfterCreateTable: true,
+	}}
+}
+
+// CurrentDatabase returns the current schema. The generic implementation runs
+// MySQL's SELECT DATABASE(), which openGauss does not have.
+func (m Migrator) CurrentDatabase() (name string) {
+	m.DB.Raw("SELECT current_schema()").Scan(&name)
+	return
+}
+
+// HasTable implements gorm.Migrator.
+func (m Migrator) HasTable(value interface{}) bool {
+	var count int64
+	_ = m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		return m.DB.Raw(`
+SELECT count(*) FROM information_schema.tables
+WHERE table_schema = current_schema() AND table_name = ? AND table_type = 'BASE TABLE'`,
+			stmt.Table).Scan(&count).Error
+	})
+	return count > 0
+}
+
+// GetTables implements gorm.Migrator.
+func (m Migrator) GetTables() (tables []string, err error) {
+	err = m.DB.Raw(`
+SELECT table_name FROM information_schema.tables
+WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'
+ORDER BY table_name`).Scan(&tables).Error
+	return
+}
+
+// HasColumn implements gorm.Migrator.
+func (m Migrator) HasColumn(value interface{}, name string) bool {
+	var count int64
+	_ = m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema != nil {
+			if field := stmt.Schema.LookUpField(name); field != nil {
+				name = field.DBName
+			}
+		}
+		return m.DB.Raw(`
+SELECT count(*) FROM information_schema.columns
+WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`,
+			stmt.Table, name).Scan(&count).Error
+	})
+	return count > 0
+}
+
+// HasConstraint implements gorm.Migrator.
+func (m Migrator) HasConstraint(value interface{}, name string) bool {
+	var count int64
+	_ = m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		return m.DB.Raw(`
+SELECT count(*) FROM information_schema.table_constraints
+WHERE table_schema = current_schema() AND table_name = ? AND constraint_name = ?`,
+			stmt.Table, name).Scan(&count).Error
+	})
+	return count > 0
+}
+
+// HasIndex implements gorm.Migrator. information_schema.statistics does not
+// exist on a PostgreSQL-wire catalog, so the check reads pg_indexes.
+func (m Migrator) HasIndex(value interface{}, name string) bool {
+	var count int64
+	_ = m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema != nil {
+			if idx := stmt.Schema.LookIndex(name); idx != nil {
+				name = idx.Name
+			}
+		}
+		return m.DB.Raw(`
+SELECT count(*) FROM pg_catalog.pg_indexes
+WHERE schemaname = current_schema() AND tablename = ? AND indexname = ?`,
+			stmt.Table, name).Scan(&count).Error
+	})
+	return count > 0
+}
+
+// DropIndex implements gorm.Migrator. The generic form is MySQL's
+// DROP INDEX name ON table.
+func (m Migrator) DropIndex(value interface{}, name string) error {
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema != nil {
+			if idx := stmt.Schema.LookIndex(name); idx != nil {
+				name = idx.Name
+			}
+		}
+		return m.DB.Exec("DROP INDEX IF EXISTS ?", clause.Column{Name: name}).Error
+	})
+}
+
+// RenameIndex implements gorm.Migrator.
+func (m Migrator) RenameIndex(value interface{}, oldName, newName string) error {
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema != nil {
+			if idx := stmt.Schema.LookIndex(oldName); idx != nil {
+				oldName = idx.Name
+			}
+			if idx := stmt.Schema.LookIndex(newName); idx != nil {
+				newName = idx.Name
+			}
+		}
+		return m.DB.Exec("ALTER INDEX ? RENAME TO ?",
+			clause.Column{Name: oldName}, clause.Column{Name: newName}).Error
+	})
+}
+
+// TableType implements gorm.Migrator. The generic implementation reports
+// "not supported".
+func (m Migrator) TableType(value interface{}) (gorm.TableType, error) {
+	var tableType migrator.TableType
+	err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		return m.DB.Raw(`
+SELECT table_schema, table_name, table_type FROM information_schema.tables
+WHERE table_schema = current_schema() AND table_name = ?`,
+			stmt.Table).Row().Scan(&tableType.SchemaValue, &tableType.NameValue, &tableType.TypeValue)
+	})
+	return tableType, err
+}
+
+// columnTypesQuery reads one row per column with everything AutoMigrate
+// compares: the full SQL type from format_type (so length and precision are
+// part of the name, as in gorm.io/driver/postgres), nullability (the driver
+// reports it as unknown), the default, and the comment.
+const columnTypesQuery = `
+SELECT
+    c.column_name,
+    (c.is_nullable = 'YES') AS nullable,
+    COALESCE(format_type(a.atttypid, a.atttypmod), c.udt_name) AS data_type,
+    c.character_maximum_length,
+    c.numeric_precision,
+    c.numeric_scale,
+    c.datetime_precision,
+    COALESCE(c.column_default, '') AS column_default,
+    COALESCE(d.description, '') AS column_comment,
+    COALESCE(c.is_identity, 'NO') AS is_identity
+FROM information_schema.columns AS c
+JOIN pg_catalog.pg_class AS cl
+    ON cl.relname = c.table_name
+   AND cl.relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = c.table_schema)
+JOIN pg_catalog.pg_attribute AS a
+    ON a.attrelid = cl.oid
+   AND a.attname = c.column_name
+   AND a.attnum > 0
+   AND NOT a.attisdropped
+LEFT JOIN pg_catalog.pg_description AS d
+    ON d.objoid = cl.oid
+   AND d.objsubid = a.attnum
+WHERE c.table_schema = current_schema()
+  AND c.table_name = ?
+ORDER BY c.ordinal_position`
+
+// constraintsQuery reports the primary-key and unique constraints, which decide
+// the PrimaryKey and Unique flags the generic diff relies on.
+const constraintsQuery = `
+SELECT tc.constraint_type, kcu.column_name, tc.constraint_name
+FROM information_schema.table_constraints AS tc
+JOIN information_schema.key_column_usage AS kcu
+    ON kcu.constraint_name = tc.constraint_name
+   AND kcu.constraint_schema = tc.constraint_schema
+   AND kcu.table_name = tc.table_name
+WHERE tc.table_schema = current_schema()
+  AND tc.table_name = ?
+  AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+ORDER BY tc.constraint_name, kcu.ordinal_position`
+
+// indexesQuery lists user indexes with their columns in key order. Indexes that
+// back a constraint are excluded: they are created implicitly and the generic
+// migrator must not try to manage them.
+const indexesQuery = `
+SELECT i.relname AS index_name, ix.indisunique AS is_unique, a.attname AS column_name
+FROM pg_catalog.pg_index AS ix
+JOIN pg_catalog.pg_class AS i ON i.oid = ix.indexrelid
+JOIN pg_catalog.pg_class AS t ON t.oid = ix.indrelid
+JOIN pg_catalog.pg_namespace AS n ON n.oid = t.relnamespace
+JOIN LATERAL unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) ON true
+JOIN pg_catalog.pg_attribute AS a ON a.attrelid = t.oid AND a.attnum = k.attnum
+WHERE t.relname = ?
+  AND n.nspname = current_schema()
+  AND ix.indisprimary = false
+  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint AS con WHERE con.conindid = ix.indexrelid)
+ORDER BY i.relname, k.ord`
+
+// ColumnTypes implements gorm.Migrator.
+func (m Migrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
+	columns := make([]gorm.ColumnType, 0)
+	err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		primaryKeys, uniques, err := m.constraintColumns(stmt.Table)
+		if err != nil {
+			return err
+		}
+
+		rows, err := m.DB.Raw(columnTypesQuery, stmt.Table).Rows()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+
+		for rows.Next() {
+			var (
+				name       string
+				nullable   bool
+				dataType   string
+				length     sql.NullInt64
+				precision  sql.NullInt64
+				scale      sql.NullInt64
+				datetime   sql.NullInt64
+				defaultVal sql.NullString
+				comment    sql.NullString
+				identity   string
+			)
+			if err := rows.Scan(&name, &nullable, &dataType, &length, &precision, &scale,
+				&datetime, &defaultVal, &comment, &identity); err != nil {
+				return err
+			}
+
+			column := migrator.ColumnType{
+				NameValue:         sql.NullString{String: name, Valid: true},
+				DataTypeValue:     sql.NullString{String: dataType, Valid: true},
+				ColumnTypeValue:   sql.NullString{String: dataType, Valid: true},
+				NullableValue:     sql.NullBool{Bool: nullable, Valid: true},
+				PrimaryKeyValue:   sql.NullBool{Bool: contains(primaryKeys, name), Valid: true},
+				UniqueValue:       sql.NullBool{Bool: contains(uniques, name), Valid: true},
+				LengthValue:       length,
+				DefaultValueValue: sql.NullString{String: defaultVal.String, Valid: defaultVal.String != ""},
+				CommentValue:      sql.NullString{String: comment.String, Valid: comment.String != ""},
+			}
+			// A serial default is a sequence reference, not a column default:
+			// keeping it would make every AutoMigrate diff see a missing default.
+			if strings.HasPrefix(strings.ToLower(defaultVal.String), "nextval(") {
+				column.AutoIncrementValue = sql.NullBool{Bool: true, Valid: true}
+				column.DefaultValueValue = sql.NullString{}
+			}
+			if identity != "" && !strings.EqualFold(identity, "NO") {
+				column.AutoIncrementValue = sql.NullBool{Bool: true, Valid: true}
+			}
+			// DecimalSize is the only slot the generic diff reads for precision,
+			// so it carries the numeric precision or the fractional time
+			// precision. Every other type reports it as unknown.
+			switch {
+			case isNumericTypeName(dataType):
+				column.DecimalSizeValue = precision
+				column.ScaleValue = scale
+			case isTimeTypeName(dataType):
+				column.DecimalSizeValue = datetime
+			}
+			columns = append(columns, column)
+		}
+		return rows.Err()
+	})
+	return columns, err
+}
+
+// constraintColumns returns the primary-key column names and the column names
+// covered by a single-column unique constraint. A composite unique constraint
+// is not reported per column, because the generic diff compares one column.
+func (m Migrator) constraintColumns(table string) (primaryKeys, uniques []string, err error) {
+	rows, err := m.DB.Raw(constraintsQuery, table).Rows()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	type constraintState struct {
+		kind    string
+		columns []string
+	}
+	collected := make(map[string]*constraintState)
+	order := make([]string, 0)
+
+	for rows.Next() {
+		var constraintType, column, constraintName string
+		if err := rows.Scan(&constraintType, &column, &constraintName); err != nil {
+			return nil, nil, err
+		}
+		state, ok := collected[constraintName]
+		if !ok {
+			state = &constraintState{kind: constraintType}
+			collected[constraintName] = state
+			order = append(order, constraintName)
+		}
+		state.columns = append(state.columns, column)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	for _, name := range order {
+		state := collected[name]
+		switch state.kind {
+		case "PRIMARY KEY":
+			primaryKeys = append(primaryKeys, state.columns...)
+		case "UNIQUE":
+			if len(state.columns) == 1 {
+				uniques = append(uniques, state.columns[0])
+			}
+		}
+	}
+	return primaryKeys, uniques, nil
+}
+
+// GetIndexes implements gorm.Migrator.
+func (m Migrator) GetIndexes(value interface{}) ([]gorm.Index, error) {
+	built := make([]migrator.Index, 0)
+	err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		rows, err := m.DB.Raw(indexesQuery, stmt.Table).Rows()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+
+		var current *migrator.Index
+		for rows.Next() {
+			var indexName, columnName string
+			var unique bool
+			if err := rows.Scan(&indexName, &unique, &columnName); err != nil {
+				return err
+			}
+			if current == nil || current.NameValue != indexName {
+				built = append(built, migrator.Index{
+					TableName:       stmt.Table,
+					NameValue:       indexName,
+					UniqueValue:     sql.NullBool{Bool: unique, Valid: true},
+					PrimaryKeyValue: sql.NullBool{Valid: true},
+				})
+				current = &built[len(built)-1]
+			}
+			current.ColumnList = append(current.ColumnList, columnName)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	indexes := make([]gorm.Index, len(built))
+	for i := range built {
+		indexes[i] = built[i]
+	}
+	return indexes, nil
+}
+
+// CreateTable implements gorm.Migrator. Comments are a separate statement
+// because openGauss has no inline column comment syntax.
+func (m Migrator) CreateTable(values ...interface{}) error {
+	if err := m.Migrator.CreateTable(values...); err != nil {
+		return err
+	}
+	for _, value := range values {
+		if err := m.commentColumns(value, ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AddColumn implements gorm.Migrator, adding the comment of the new column.
+func (m Migrator) AddColumn(value interface{}, field string) error {
+	if err := m.Migrator.AddColumn(value, field); err != nil {
+		return err
+	}
+	return m.commentColumns(value, field)
+}
+
+// commentColumns emits COMMENT ON COLUMN for every commented field, or only for
+// the named field when one is given.
+func (m Migrator) commentColumns(value interface{}, only string) error {
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema == nil {
+			return nil
+		}
+		for _, name := range stmt.Schema.DBNames {
+			field := stmt.Schema.LookUpField(name)
+			if field == nil || field.Comment == "" {
+				continue
+			}
+			if only != "" && !strings.EqualFold(field.DBName, only) && !strings.EqualFold(field.Name, only) {
+				continue
+			}
+			if err := m.DB.Exec("COMMENT ON COLUMN ? IS ?",
+				clause.Column{Table: stmt.Table, Name: field.DBName},
+				clause.Expr{SQL: quoteLiteral(field.Comment)}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// MigrateColumn implements gorm.Migrator. Primary keys are skipped: a serial key
+// is reported as its integer type and comparing it would emit a spurious ALTER
+// on every run. Non-primary columns are compared through a normalized type name.
+func (m Migrator) MigrateColumn(value interface{}, field *schema.Field, columnType gorm.ColumnType) error {
+	if field.IgnoreMigration {
+		return nil
+	}
+	if !field.PrimaryKey {
+		view := columnTypeView{
+			base:              columnType,
+			field:             field,
+			name:              normalizeTypeName(columnType.DatabaseTypeName()),
+			unreadableDefault: isBooleanLiteralDefault(columnType, field),
+		}
+		if err := m.Migrator.MigrateColumn(value, field, view); err != nil {
+			return err
+		}
+	}
+	return m.commentColumns(value, field.DBName)
+}
+
+// columnTypeView narrows what the generic diff sees: the live type name in this
+// dialect's spelling, a precision that only matters when the model declares one,
+// and a boolean default the server records faithfully. Every other method is
+// forwarded, because embedding gorm.ColumnType directly would collide with its
+// ColumnType() method.
+type columnTypeView struct {
+	base  gorm.ColumnType
+	field *schema.Field
+	name  string
+
+	// unreadableDefault marks a boolean column whose literal default the server
+	// records as the text "false" whatever the value is.
+	unreadableDefault bool
+}
+
+func (v columnTypeView) Name() string                { return v.base.Name() }
+func (v columnTypeView) DatabaseTypeName() string    { return v.name }
+func (v columnTypeView) ColumnType() (string, bool)  { return v.base.ColumnType() }
+func (v columnTypeView) PrimaryKey() (bool, bool)    { return v.base.PrimaryKey() }
+func (v columnTypeView) AutoIncrement() (bool, bool) { return v.base.AutoIncrement() }
+func (v columnTypeView) Length() (int64, bool)       { return v.base.Length() }
+func (v columnTypeView) Nullable() (bool, bool)      { return v.base.Nullable() }
+func (v columnTypeView) Unique() (bool, bool)        { return v.base.Unique() }
+func (v columnTypeView) ScanType() reflect.Type      { return v.base.ScanType() }
+func (v columnTypeView) Comment() (string, bool)     { return v.base.Comment() }
+
+// DecimalSize reports a precision only when the model declares one. Without a
+// declared precision the generic comparison would read the precision this
+// dialect itself generated (numeric(20,0) for uint64, timestamptz(6) by default)
+// as a difference and alter the column on every AutoMigrate run.
+func (v columnTypeView) DecimalSize() (int64, int64, bool) {
+	if v.field == nil || v.field.Precision == 0 {
+		return 0, 0, false
+	}
+	return v.base.DecimalSize()
+}
+
+// DefaultValue reports the declared default for a column whose live default
+// cannot be read back, so the diff neither churns nor silently drops a default.
+func (v columnTypeView) DefaultValue() (string, bool) {
+	if v.unreadableDefault && v.field != nil {
+		return v.field.DefaultValue, v.field.HasDefaultValue
+	}
+	return v.base.DefaultValue()
+}
+
+// isBooleanLiteralDefault reports the openGauss catalog quirk behind
+// unreadableDefault: every boolean literal default, true or false, is recorded
+// as the text "false". Expression defaults such as (1 = 1) are recorded as
+// written and stay comparable.
+func isBooleanLiteralDefault(columnType gorm.ColumnType, field *schema.Field) bool {
+	if field.GORMDataType != schema.Bool {
+		return false
+	}
+	value, ok := columnType.DefaultValue()
+	return ok && (value == "true" || value == "false")
+}
+
+// AlterColumn implements gorm.Migrator. The generic form emits ALTER COLUMN TYPE
+// without a USING clause, which openGauss rejects for a change that needs an
+// explicit cast, so the type change carries one.
+func (m Migrator) AlterColumn(value interface{}, field string) error {
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema == nil {
+			return fmt.Errorf("opengauss: AlterColumn needs a model, got %T", value)
+		}
+		fieldInfo := stmt.Schema.LookUpField(field)
+		if fieldInfo == nil {
+			return fmt.Errorf("opengauss: no field %q on table %q", field, stmt.Table)
+		}
+
+		current, err := m.columnType(value, fieldInfo.DBName)
+		if err != nil {
+			return err
+		}
+		if current == nil {
+			return nil
+		}
+
+		table := m.CurrentTable(stmt)
+		column := clause.Column{Name: fieldInfo.DBName}
+		// FullDataTypeOf also renders NOT NULL and DEFAULT, which are not part
+		// of an ALTER COLUMN TYPE clause, so the type comes from DataTypeOf.
+		// A serial type is not an ALTER target, so its integer base is used.
+		targetType := serialBaseType(m.DataTypeOf(fieldInfo))
+		target := clause.Expr{SQL: targetType}
+
+		if targetType != normalizeTypeName(current.DatabaseTypeName()) {
+			if err := m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? TYPE ? USING ?::?",
+				table, column, target, column, target).Error; err != nil {
+				return err
+			}
+		}
+
+		if fieldInfo.NotNull {
+			if nullable, ok := current.Nullable(); ok && nullable {
+				if err := m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? SET NOT NULL", table, column).Error; err != nil {
+					return err
+				}
+			}
+		} else if nullable, ok := current.Nullable(); ok && !nullable {
+			if err := m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? DROP NOT NULL", table, column).Error; err != nil {
+				return err
+			}
+		}
+
+		if fieldInfo.AutoIncrement {
+			// A serial column's default is a sequence reference owned by the
+			// type; it is never rewritten here.
+			return nil
+		}
+
+		_, hasDefault := current.DefaultValue()
+		if !fieldInfo.HasDefaultValue || strings.EqualFold(fieldInfo.DefaultValue, "NULL") {
+			if !hasDefault {
+				return nil
+			}
+			return m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? DROP DEFAULT", table, column).Error
+		}
+		return m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? SET DEFAULT ?",
+			table, column, m.defaultValueExpression(fieldInfo)).Error
+	})
+}
+
+// defaultValueExpression renders a field default as an SQL literal or a raw
+// expression, never as a bind parameter: a DDL statement cannot take one.
+func (m Migrator) defaultValueExpression(field *schema.Field) clause.Expression {
+	if field.DefaultValueInterface != nil {
+		stmt := &gorm.Statement{Vars: []interface{}{field.DefaultValueInterface}}
+		m.dialector.BindVarTo(stmt, stmt, field.DefaultValueInterface)
+		return clause.Expr{SQL: m.dialector.Explain(stmt.SQL.String(), field.DefaultValueInterface)}
+	}
+	return clause.Expr{SQL: field.DefaultValue}
+}
+
+// columnType returns the live column with the given name, or nil.
+func (m Migrator) columnType(value interface{}, column string) (gorm.ColumnType, error) {
+	columns, err := m.ColumnTypes(value)
+	if err != nil {
+		return nil, err
+	}
+	for _, candidate := range columns {
+		if strings.EqualFold(candidate.Name(), column) {
+			return candidate, nil
+		}
+	}
+	return nil, nil
+}
+
+// normalizeTypeName rewrites the names format_type returns into the spellings
+// DataTypeOf generates, so the generic prefix comparison compares like with like.
+func normalizeTypeName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case strings.HasSuffix(name, " with time zone"):
+		base := strings.TrimSuffix(name, " with time zone")
+		return "timestamptz" + strings.TrimPrefix(base, "timestamp")
+	case strings.HasSuffix(name, " without time zone"):
+		base := strings.TrimSuffix(name, " without time zone")
+		return "timestamp" + strings.TrimPrefix(base, "timestamp")
+	case strings.HasPrefix(name, "character varying"):
+		return "varchar" + strings.TrimPrefix(name, "character varying")
+	case strings.HasPrefix(name, "character("):
+		return "char" + strings.TrimPrefix(name, "character")
+	}
+	return name
+}
+
+// isTimeTypeName reports whether the live type holds a timestamp, whose
+// fractional precision the generic diff compares through DecimalSize.
+func isTimeTypeName(name string) bool {
+	name = strings.ToLower(name)
+	return strings.HasPrefix(name, "timestamp") || strings.HasPrefix(name, "time ")
+}
+
+// isNumericTypeName reports whether the live type carries a decimal precision.
+func isNumericTypeName(name string) bool {
+	name = strings.ToLower(name)
+	return strings.HasPrefix(name, "numeric") || strings.HasPrefix(name, "decimal")
+}
+
+// serialBaseType maps a serial type to the integer type beneath it, which is the
+// only form valid in ALTER COLUMN TYPE.
+func serialBaseType(name string) string {
+	switch name {
+	case typeSmallserial:
+		return typeSmallint
+	case typeSerial:
+		return typeInteger
+	case typeBigserial:
+		return typeBigint
+	}
+	return name
+}
+
+// contains reports whether values holds name.
+func contains(values []string, name string) bool {
+	for _, value := range values {
+		if strings.EqualFold(value, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// quoteLiteral renders an SQL string literal for statements that cannot take a
+// bind parameter, such as COMMENT ON COLUMN.
+func quoteLiteral(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}

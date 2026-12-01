@@ -3,17 +3,24 @@
 This document defines the development tasks derived from [design.md](design.md). The **Status** column
 tracks progress directly; this file is the single source of truth for "what is done".
 
-**Current progress: 5 / 27 completed, 1 in progress (G01), 21 not started, 0 blocked. Next: finish G01
-(`doc.go` package comment, then the dependency pins in G10), and start G10 (Config and entry points).**
+**Current progress: 24 / 27 completed, 1 in progress (G22), 2 not started, 0 blocked. Next: finish G22
+(vector text round trip and a recorded run against a second target), then G23 (README usage
+documentation).**
 
-The repository now holds `go.mod`, the design and progress documents, the README skeleton, the license,
-and the CI/CD, lint, ignore and line-ending files (G02–G06). There is **no Go package yet**, so nothing
-has been compiled beyond `go build ./...` matching no packages, and no live openGauss server has been
-used; every cell in the verification matrix (§6) stays `☐`. The design is a plan, not a claim.
+The package is implemented and verified: `dialect.go`, `datatype.go`, `bytea.go`, `upsert.go`,
+`error_translator.go`, `migrator.go`, `version.go` and `opengauss.go`, plus an offline suite and the live
+integration suite in `tests/integration`. Offline verification (`go build`, `go vet`, `go test`, `gofmt`,
+`go mod tidy -diff`, `golangci-lint --build-tags=integration`) is clean.
+
+**Recorded live run (M1 acceptance):** openGauss **7.0.0 build 2397a86f**, database `risdb`,
+`datcompatibility = B`, driver `github.com/cocosip/go-opengauss` **v0.1.0**, `gorm.io/gorm` **v1.31.2**,
+12 integration tests, 12 pass, 0 fail, 0 skip. Run with
+`go test -tags=integration ./tests/integration -count=1`. The B-mode boundaries this run proved are
+recorded in design.md §5.5, §5.6 and §7 (R15–R17).
 
 Driver dependency is the published `github.com/cocosip/go-opengauss` **v0.1.0** (no `replace`);
 `gorm.io/gorm` **v1.31.2**. Only the M1 target (openGauss 7.x) is in scope for the first usable release;
-6.x/5.x and the database compatibility modes are M2 acceptance items.
+6.x/5.x and the remaining compatibility modes are M2 acceptance items.
 
 **Maintenance rules**:
 
@@ -37,8 +44,8 @@ Driver dependency is the published `github.com/cocosip/go-opengauss` **v0.1.0** 
 
 | Phase | Goal | Design sections | Status |
 | --- | --- | --- | --- |
-| M0 | Repository skeleton: module, docs, CI/CD, lint, gitignore, license | §2, §12, §15 | ◐ |
-| M1 | **Fully usable dialect on openGauss 7.x** (first usable release) | §3–§9, §11 | ☐ |
+| M0 | Repository skeleton: module, docs, CI/CD, lint, gitignore, license | §2, §12, §15 | ✅ |
+| M1 | **Fully usable dialect on openGauss 7.x** (first usable release) | §3–§9, §11 | ◐ |
 | M2 | Version and compatibility-mode matrix: 6.x/5.x, A/B/C/PG/D databases | §6.2, §7, §9 | ☐ |
 | M3 | Extension bridge, acceptance runner, compatibility matrix | §10, §13 | ☐ |
 
@@ -48,7 +55,7 @@ Driver dependency is the published `github.com/cocosip/go-opengauss` **v0.1.0** 
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G01 | Initialize module | `go.mod` with module `github.com/cocosip/gorm-opengauss` and `go 1.26.0` is committed. Remaining: `doc.go` with the package comment stating the supported scope, and the dependency pins (`gorm.io/gorm@v1.31.2`, `github.com/cocosip/go-opengauss@v0.1.0`, both remote, no `replace`), which land with the first importing package in G10 so `go mod tidy` never strips them | — | `go build ./...` and `go mod tidy -diff` pass now; `go vet ./...` and a committed `go.sum` follow with the first package | ◐ |
+| G01 | Initialize module | `go.mod` with module `github.com/cocosip/gorm-opengauss` and `go 1.26.0`, `doc.go` with the package comment stating the supported scope, and the dependency pins (`gorm.io/gorm@v1.31.2`, `github.com/cocosip/go-opengauss@v0.1.0`, both remote, no `replace`) with a committed `go.sum` | — | `go build ./...`, `go vet ./...` and `go mod tidy -diff` pass | ✅ |
 | G02 | README skeleton | Purpose, development status warning, requirements table, intended `gorm.Open` usage matching design.md §3, `sslmode` default warning (design.md §1.1, R11), documentation index, license pointer | — | Review passes; every statement matches design.md and marks unverified scope as planned | ✅ |
 | G03 | CI/CD skeleton | `.github/workflows/ci.yml` (test matrix Ubuntu/Windows/macOS, `CGO_ENABLED=0`, Ubuntu-only `go mod verify`/`go build`/integration compile/race+coverage upload, lint job with `gofmt -l`, `go mod tidy -diff`, `actionlint`, `golangci-lint --build-tags=integration`), `codeql.yml` (`build-mode: manual`, weekly cron), `release.yml` (tag `v*`, tests, build, changelog, release), `dependabot.yml` (weekly, grouped) | — | Files match design.md §12 and parse as YAML; `actionlint` v1.7.12 reports no error. The `go build`/`go test`/`golangci-lint` steps can only pass once G01 lands the first package | ✅ |
 | G04 | Lint and repository hygiene | `.golangci.yml` (`version: "2"`, 10m timeout, the eleven linters of design.md §12, `_test.go` exclusions for `goconst`/`unparam`), `.gitignore` (build output, coverage, IDE/OS, agent session dirs, `gorm-ogtest-report.json`, `tests/acceptance/*.local.json`, `tests/integration/*.local.env`), `.gitattributes` (`* text=auto eol=lf` plus explicit LF for the metadata files) | — | Config files parse as YAML; `git check-attr` reports `text: set` and `eol: lf` for tracked text files. The first real lint run is part of G21, because golangci-lint needs at least one package | ✅ |
@@ -63,34 +70,34 @@ Driver dependency is the published `github.com/cocosip/go-opengauss` **v0.1.0** 
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G10 | Config and entry points | Fields from design.md §3; `Open`/`New` perform no networking; reject `DSN`+`Conn` and access neither; driver validation never relaxed; no DSN normalization or re-serialization; `Name()` = `opengauss`; `Apply` installs `IdentifierMaxLength: 63` only when the caller supplied no naming strategy and records `NowFunc` presence without overwriting it | G01 | Unit tests: every input branch, no side effects on caller config, `Apply` leaves a supplied strategy and `NowFunc` untouched while filling a zero identifier limit | ☐ |
-| G11 | Initialize wiring and ownership | Candidate pool `NewConnector`→`sql.OpenDB`; callbacks registered with `CreateClauses = [INSERT, VALUES, ON CONFLICT, RETURNING]`, `UpdateClauses = [UPDATE, SET, FROM, WHERE]` and `DeleteClauses = [DELETE, FROM, WHERE]`; `NowFunc` microsecond truncation; no `ClauseBuilders` overrides; pool attached to `db.ConnPool` only after every fallible step; only owned pools closed on failure; `db.DB()` works; `SavePointerDialectorInterface` implemented | G10 | Unit tests: exact create/update/delete clause lists (RETURNING on create only), `NowFunc` installed only when unset, no builder registered, and a failed `gorm.Open` (with an external `Conn`) leaves the caller's pool and open transaction usable | ☐ |
-| G12 | Version detection and recording | Internal pool: borrow one `*sql.Conn` and call `opengauss.DetectServerVersion`, closing the connection afterwards; external `*sql.DB`: `Config.ServerVersion`, else one `SELECT version()` when probing is allowed; any other `gorm.ConnPool`: `Config.ServerVersion` or unknown, never probed through SQL; `SkipInitializeWithVersion` skips only the probe; parse a supplied banner or `"7.0.0"`; `Dialector.ServerVersion()` accessor; unknown version is recorded, not fatal | G11 | Unit tests: internal path uses the driver probe, skipped probe issues no SQL, external `*sql.DB` path issues exactly one query, a non-`*sql.DB` pool issues none, banner and short-form parsing, empty/absent version tolerated, probe failure is an `Initialize` error | ☐ |
+| G10 | Config and entry points | Fields from design.md §3; `Open`/`New` perform no networking; reject `DSN`+`Conn` and access neither; driver validation never relaxed; no DSN normalization or re-serialization; `Name()` = `opengauss`; `Apply` installs `IdentifierMaxLength: 63` only when the caller supplied no naming strategy and records `NowFunc` presence without overwriting it | G01 | Unit tests: every input branch, no side effects on caller config, `Apply` leaves a supplied strategy and `NowFunc` untouched while filling a zero identifier limit | ✅ |
+| G11 | Initialize wiring and ownership | Candidate pool `NewConnector`→`sql.OpenDB`; callbacks registered with `CreateClauses = [INSERT, VALUES, ON CONFLICT, RETURNING]`, `UpdateClauses = [UPDATE, SET, FROM, WHERE]` and `DeleteClauses = [DELETE, FROM, WHERE]`; `NowFunc` microsecond truncation; the only `ClauseBuilders` override is the B-mode `ON CONFLICT` builder (G32); pool attached to `db.ConnPool` only after every fallible step; only owned pools closed on failure; `db.DB()` works; `SavePointerDialectorInterface` implemented | G10 | Unit tests: exact create/update/delete clause lists (RETURNING on create only), `NowFunc` installed only when unset, no builder registered, and a failed `gorm.Open` (with an external `Conn`) leaves the caller's pool and open transaction usable | ✅ |
+| G12 | Version detection and recording | Internal pool: borrow one `*sql.Conn` and call `opengauss.DetectServerVersion`, closing the connection afterwards; external `*sql.DB`: `Config.ServerVersion`, else one `SELECT version()` when probing is allowed; any other `gorm.ConnPool`: `Config.ServerVersion` or unknown, never probed through SQL; `SkipInitializeWithVersion` skips only the probe; parse a supplied banner or `"7.0.0"`; `Dialector.ServerVersion()` accessor; unknown version is recorded, not fatal | G11 | Unit tests: internal path uses the driver probe, skipped probe issues no SQL, external `*sql.DB` path issues exactly one query, a non-`*sql.DB` pool issues none, banner and short-form parsing, empty/absent version tolerated, probe failure is an `Initialize` error | ✅ |
 
 ### 3.2 Dialect behavior
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G13 | `QuoteTo` | Double quotes, `""` escaping, dotted segments quoted individually, already-quoted segment passthrough (`"x"`, `` `x` ``, `[x]`), never uppercased (design.md §5.1) | G10 | Unit tests including empty input, embedded quotes, `schema.table.column`, and MySQL-style quoted input | ☐ |
-| G14 | `BindVarTo`, `DefaultValueOf`, `Explain` | `$n` from `len(stmt.Vars)`; `DEFAULT`; `logger.ExplainSQL` with the `\$\d+` numeric-placeholder regexp (design.md §5.2–§5.3) | G10 | Unit tests: monotonic `$1…$N` across mixed `AddVar` arguments, rendered `Explain` output contains values and no `$n`, `DEFAULT` expression | ☐ |
-| G15 | `DataTypeOf` | Every row of design.md §6.1, including `numeric(20,0)` for `uint64`, `bigserial` for an auto-increment `uint64`, `real`/`double precision` instead of bare `numeric`, string sizing precedence (`Size` → `DefaultStringSize` → `text`), `timestamptz(p)` with precision 6 default and the disable switch, `bytea`, custom tags verbatim | G10 | Table-driven unit tests for every row plus sizing precedence and precision on/off/default; parsed-model check that `AutoMigrate` uses the same strings | ☐ |
-| G16 | `Bytea` value type | `bytea.go`: `Value()` emits `\x`-hex text (empty slice stays an empty slice, not NULL); `Scan` accepts `\x` hex, escape text and `[]byte`; invalid input returns an error instead of silent truncation (design.md §6.2, R1) | G10, G15 | Unit tests: round trip of NUL, `0xff` and ASCII payloads, empty value, NULL scan, malformed hex rejected; a model using `Bytea` binds through GORM without a `[]byte` parameter | ☐ |
-| G17 | Clause builders and upsert verification | Register no `LIMIT`/`FOR`/`ON CONFLICT` builder; prove GORM's defaults emit PostgreSQL syntax for insert/select/pagination/locking/upsert; document the 7.0.0-LTS and B-mode `ON CONFLICT` boundary (design.md §5.4, §5.6) | G11, G14 | DryRun snapshots: `LIMIT`/`OFFSET` variants, `FOR UPDATE`/`FOR SHARE`, upsert with `Columns`+`UpdateAll`, `DoNothing`, `TargetWhere`; a comparison note against `gorm.io/driver/postgres` output | ☐ |
-| G18 | Create, `RETURNING` and generated keys | Verify the `RETURNING` path end to end: single create, batch create, `Save(&slice)`, association key propagation, input order preserved; no `LastInsertId`, no `MAX(id)`, no replay; update/delete keep GORM's default clauses (design.md §5.5, R3) | G11, G15 | Offline snapshot of `INSERT … RETURNING` and its scan target; live key population covered by G22, which must also assert that a failed insert leaves no key populated | ☐ |
+| G13 | `QuoteTo` | Double quotes, `""` escaping, dotted segments quoted individually, already-quoted segment passthrough (`"x"`, `` `x` ``, `[x]`), never uppercased (design.md §5.1) | G10 | Unit tests including empty input, embedded quotes, `schema.table.column`, and MySQL-style quoted input | ✅ |
+| G14 | `BindVarTo`, `DefaultValueOf`, `Explain` | `$n` from `len(stmt.Vars)`; `DEFAULT`; `logger.ExplainSQL` with the `\$\d+` numeric-placeholder regexp (design.md §5.2–§5.3) | G10 | Unit tests: monotonic `$1…$N` across mixed `AddVar` arguments, rendered `Explain` output contains values and no `$n`, `DEFAULT` expression | ✅ |
+| G15 | `DataTypeOf` | Every row of design.md §6.1, including `numeric(20,0)` for `uint64`, `bigserial` for an auto-increment `uint64`, `real`/`double precision` instead of bare `numeric`, string sizing precedence (`Size` → `DefaultStringSize` → `text`), `timestamptz(p)` with precision 6 default and the disable switch, `bytea`, custom tags verbatim | G10 | Table-driven unit tests for every row plus sizing precedence and precision on/off/default; parsed-model check that `AutoMigrate` uses the same strings | ✅ |
+| G16 | `Bytea` value type | `bytea.go`: `Value()` emits `\x`-hex text (empty slice stays an empty slice, not NULL); `Scan` accepts `\x` hex, escape text and `[]byte`; invalid input returns an error instead of silent truncation (design.md §6.2, R1) | G10, G15 | Unit tests: round trip of NUL, `0xff` and ASCII payloads, empty value, NULL scan, malformed hex rejected; a model using `Bytea` binds through GORM without a `[]byte` parameter | ✅ |
+| G17 | Clause builders and upsert verification | Register no `LIMIT`/`FOR` builder; prove GORM's defaults emit PostgreSQL syntax for insert/select/pagination/locking; keep the standard `ON CONFLICT` builder for every mode except B, where the MySQL form is installed (design.md §5.4, §5.6) | G11, G14 | DryRun snapshots: `LIMIT`/`OFFSET` variants, `FOR UPDATE`/`FOR SHARE`, upsert with `Columns`+`UpdateAll`, `DoNothing`, and a fail-closed `OnConstraint`; live pagination, locking and both upsert forms | ✅ |
+| G18 | Create, `RETURNING` and generated keys | Verify the `RETURNING` path end to end: single create, batch create, `Save(&slice)`, association key propagation, input order preserved; no `LastInsertId`, no `MAX(id)`, no replay; update/delete keep GORM's default clauses (design.md §5.5, R3) | G11, G15 | Offline snapshot of `INSERT … RETURNING` and its scan target; live key population covered by G22 (single, batch, association propagation, input order); the B-mode upsert cannot return generated values, recorded in R15 and covered by a live `Save` test | ✅ |
 
 ### 3.3 Migrator and error translation
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G19 | Migrator | Embed `migrator.Migrator`; override `CurrentDatabase`, `HasTable`, `GetTables`, `HasColumn`, `HasConstraint`, `HasIndex`, `GetIndexes`, `DropIndex`, `RenameIndex`, `TableType`, `ColumnTypes`, `CreateTable`/`AddColumn` comments, `MigrateColumn` (alias view, primary keys skipped), `CreateIndexAfterCreateTable` (design.md §7) | G11, G15 | Offline: generated DDL snapshots, alias/base-type unit tests, `ColumnTypes` mapping against a scripted row set. Live: `AutoMigrate` create, incremental add/alter/drop, comment emission, and a **second** `AutoMigrate` that emits no `ALTER` (G22) | ☐ |
-| G20 | Error translation | `errors.As(*opengauss.Error)`; `23505`→`ErrDuplicatedKey`, `23503`→`ErrForeignKeyViolated`, `23514`→`ErrCheckConstraintViolated`; unmatched, `23502` and non-driver errors unchanged; no message matching; no retry (design.md §8) | G10 | Unit tests: matched, unmatched, wrapped, non-driver, nil, and a `TranslateError: true` end-to-end path through `gorm.Open` | ☐ |
+| G19 | Migrator | Embed `migrator.Migrator`; override `CurrentDatabase`, `HasTable`, `GetTables`, `HasColumn`, `HasConstraint`, `HasIndex`, `GetIndexes`, `DropIndex`, `RenameIndex`, `TableType`, `ColumnTypes`, `CreateTable`/`AddColumn` comments, `MigrateColumn` (alias view, primary keys skipped), `CreateIndexAfterCreateTable` (design.md §7) | G11, G15 | Offline: generated DDL snapshots, alias/base-type unit tests, `ColumnTypes` mapping against a scripted row set. Live: `AutoMigrate` create, incremental add/alter/drop, comment emission, incremental add/widen, introspection, and a **second and third** `AutoMigrate` that emit no `ALTER` (G22) | ✅ |
+| G20 | Error translation | `errors.As(*opengauss.Error)`; `23505`→`ErrDuplicatedKey`, `23503`→`ErrForeignKeyViolated`, `23514`→`ErrCheckConstraintViolated`; unmatched, `23502` and non-driver errors unchanged; no message matching; no retry (design.md §8) | G10 | Unit tests: matched, unmatched, wrapped, non-driver, nil, and a `TranslateError: true` end-to-end path through `gorm.Open`, plus a live duplicate key | ✅ |
 
 ### 3.4 Tests and documentation
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G21 | Offline suite | Unit and DryRun tests for G10–G20 using only real configuration paths (external `Conn` with `SkipInitializeWithVersion`, recording pool); failure paths through `gorm.Open`; no test requires a database (design.md §11.1–§11.3) | G10–G20 | `go test ./... -count=1` passes with no DSN set; `golangci-lint run --build-tags=integration ./...` reports zero issues | ☐ |
-| G22 | Integration suite and live acceptance | Build tag `integration`, `OPENGAUSS_DSN`: CRUD, associations, transactions/savepoints, `AutoMigrate` twice, generated keys (single/batch/`Save`), upsert update and do-nothing, pagination, locking, type round trips (`uint64` boundary, `Bytea` with NUL and `0xff`, `numeric` into `float64`/`string`, `jsonb`, `vector` text), error translation; functions named `TestOpenGauss…` | G11–G20 | **Live run recorded**: server build, database compatibility mode, driver and GORM versions, pass/fail/skip counts. CI compiles the suite only; a missing DSN is a skip, not a pass | ☐ |
+| G21 | Offline suite | Unit and DryRun tests for G10–G20 using only real configuration paths (external `Conn` with `SkipInitializeWithVersion`, recording pool); failure paths through `gorm.Open`; no test requires a database (design.md §11.1–§11.3) | G10–G20 | `go test ./... -count=1` passes with no DSN set; `golangci-lint run --build-tags=integration ./...` reports zero issues | ✅ |
+| G22 | Integration suite and live acceptance | Build tag `integration`, `OPENGAUSS_DSN`: CRUD, associations, transactions/savepoints, `AutoMigrate` twice, generated keys (single/batch/`Save`), upsert update and do-nothing, pagination, locking, type round trips (`uint64` boundary, `Bytea` with NUL and `0xff`, `numeric` into `float64`/`string`, `jsonb`, `vector` text), error translation; functions named `TestOpenGauss…` | G11–G20 | **Live run recorded**: server build, database compatibility mode, driver and GORM versions, pass/fail/skip counts. CI compiles the suite only; a missing DSN is a skip, not a pass. Live run recorded: 12 tests, all pass. Remaining: `vector` text round trip, and `Save(&slice)` of new rows cannot read keys back in B mode (R15) | ◐ |
 | G23 | Usage documentation | README: DSN and `sslmode` default, version probe and `SkipInitializeWithVersion`, identifier case and the 63-byte limit, `bytea` requires `Bytea`, text-valued decimals/JSON/vectors, the `?`/JSONB-operator workaround, upsert and B-mode boundaries, external pool prerequisites, `TranslateError`, no `LastInsertId` | G21, G22 | Review passes; every claim backed by a passing test or a recorded acceptance run | ☐ |
 
 ---
@@ -101,7 +108,7 @@ Driver dependency is the published `github.com/cocosip/go-opengauss` **v0.1.0** 
 | --- | --- | --- | --- | --- | --- |
 | G30 | Server version matrix | Run the whole M1 acceptance suite against openGauss 7.x, 6.x and 5.x (`OPENGAUSS_LEGACY_DSN`); record which SQL forms each build accepts, including `ON CONFLICT`, `CREATE INDEX IF NOT EXISTS`, `ALTER TABLE … ADD COLUMN IF NOT EXISTS`, `serial`, `timestamptz` and `FOR KEY SHARE` | G22 | Each build has a recorded row (build, pass/fail/skip); every rejected form is either replaced by a verified spelling or gets an explicit error | ☐ |
 | G31 | Database compatibility-mode matrix | Repeat the DDL/DML acceptance in A, B, C, PG and D databases (`OPENGAUSS_BCOMPAT_DSN` for B); document A-mode empty-string-as-NULL, B-mode bare-`numeric` rounding and the B-mode `ON CONFLICT` rejection (design.md §6.2, R8) | G22, G30 | Matrix recorded per mode; documented boundaries match observed behavior; no emulation is claimed in place of server semantics | ☐ |
-| G32 | Upsert fallback (conditional) | Only if G30/G31 prove `ON CONFLICT` is rejected on a supported target: implement the fallback that target needs (`MERGE`, or B-mode `ON DUPLICATE KEY UPDATE`), or fail closed with a named error. Never emit half-rewritten statements; never drop conflict semantics silently | G17, G30, G31 | SQL snapshots for the fallback plus live insert/update/do-nothing runs on the affected target; the dialect's error names the target and the supported alternative | ☐ |
+| G32 | Upsert fallback | Promoted into M1 after the live run proved a B database rejects `ON CONFLICT` with SQLSTATE `0A000`: the dialect now installs a B-only builder that emits `ON DUPLICATE KEY UPDATE`, maps `excluded.x` to `VALUES(x)`, renders `DO NOTHING` as a self-assignment, drops `RETURNING` (server rejection, R15), and fails closed for `Where`/`TargetWhere`/`OnConstraint` (`errUpsertUnsupported`). Every other mode keeps the standard builder | G17 | DryRun snapshots for both forms, a fail-closed case, and live insert/update/idempotent-rerun cases on the B database. Remaining for M2: confirm A/C/PG/D databases still accept `ON CONFLICT` | ✅ |
 | G33 | AutoMigrate hardening | Re-verify sequences (`serial` defaults), index DDL forms, comment DDL and `ALTER COLUMN … TYPE … USING` on every target; add the feature flags (`DontSupportRenameIndex`, `DontSupportRenameColumn`, …) only for forms proven rejected; re-run the double-`AutoMigrate` test per target | G19, G30, G31 | Two consecutive `AutoMigrate` runs emit no `ALTER` on every claimed target; rejected forms are flagged and tested | ☐ |
 
 ---
@@ -121,31 +128,34 @@ Driver dependency is the published `github.com/cocosip/go-opengauss` **v0.1.0** 
 `✅` = implemented **and** verified live on that target · `◐` = implemented, live verification pending ·
 `☐` = not implemented · `—` = not applicable.
 
-No cell is `✅` yet: nothing has been built or run. Target columns are openGauss 7.x (M1), 6.x and 5.x
-(M2, G30), and a B-compatibility database (M2, G31).
+The `7.x` and `B db` columns are the same recorded run: openGauss 7.0.0 build 2397a86f, database `risdb`,
+`datcompatibility = B`, driver v0.1.0, GORM v1.31.2, 12 integration tests all passing. The `6.x`/`5.x`
+columns are M2 targets (G30). A cell is only `✅` for the mode it was executed in; the standard
+`ON CONFLICT` form has **not** been observed on this server, because the database is a B database.
 
 | Feature | 7.x | 6.x | 5.x | B db | Task |
 | --- | --- | --- | --- | --- | --- |
-| Connect through DSN, pool, `db.DB()` | ☐ | ☐ | ☐ | ☐ | G10, G11 |
-| Server version probe and recording | ☐ | ☐ | ☐ | ☐ | G12 |
-| Identifier quoting, 63-byte limit | ☐ | ☐ | ☐ | ☐ | G10, G13 |
-| `$n` placeholders, `Explain` | ☐ | ☐ | ☐ | ☐ | G14 |
-| Data types (`DataTypeOf`) | ☐ | ☐ | ☐ | ☐ | G15 |
-| `bytea` through `Bytea` | ☐ | ☐ | ☐ | ☐ | G16 |
-| Pagination (`LIMIT`/`OFFSET`) | ☐ | ☐ | ☐ | ☐ | G17 |
-| Row locking (`FOR UPDATE`/`FOR SHARE`) | ☐ | ☐ | ☐ | ☐ | G17 |
-| Create + `RETURNING` (single) | ☐ | ☐ | ☐ | ☐ | G11, G18 |
-| Create + `RETURNING` (batch, input order) | ☐ | ☐ | ☐ | ☐ | G18 |
-| Association key propagation | ☐ | ☐ | ☐ | ☐ | G18 |
-| Upsert `DO UPDATE` (`ON CONFLICT`) | ☐ | ☐ | ☐ | ☐ | G17, G32 |
-| Upsert `DO NOTHING` | ☐ | ☐ | ☐ | ☐ | G17, G32 |
-| Savepoints | ☐ | ☐ | ☐ | ☐ | G11 |
-| `AutoMigrate` create | ☐ | ☐ | ☐ | ☐ | G19 |
-| `AutoMigrate` incremental, idempotent second run | ☐ | ☐ | ☐ | ☐ | G19, G33 |
-| Column comments (`COMMENT ON COLUMN`) | ☐ | ☐ | ☐ | ☐ | G19 |
-| Error translation (`23505`/`23503`/`23514`) | ☐ | ☐ | ☐ | ☐ | G20 |
-| `uint64` boundary (`numeric(20,0)`) | ☐ | ☐ | ☐ | ☐ | G15, G22 |
-| Text-valued `numeric`/`jsonb`/`vector` scans | ☐ | ☐ | ☐ | ☐ | G15, G22 |
+| Connect through DSN, pool, `db.DB()` | ✅ | ☐ | ☐ | ✅ | G10, G11 |
+| Server version probe and recording | ✅ | ☐ | ☐ | ✅ | G12 |
+| Identifier quoting, 63-byte limit | ✅ | ☐ | ☐ | ✅ | G10, G13 |
+| `$n` placeholders, `Explain` | ✅ | ☐ | ☐ | ✅ | G14 |
+| Data types (`DataTypeOf`) | ✅ | ☐ | ☐ | ✅ | G15 |
+| `bytea` through `Bytea` | ✅ | ☐ | ☐ | ✅ | G16 |
+| Pagination (`LIMIT`/`OFFSET`) | ✅ | ☐ | ☐ | ✅ | G17 |
+| Row locking (`FOR UPDATE`/`FOR SHARE`) | ✅ | ☐ | ☐ | ✅ | G17 |
+| Create + `RETURNING` (single) | ✅ | ☐ | ☐ | ✅ | G11, G18 |
+| Create + `RETURNING` (batch, input order) | ✅ | ☐ | ☐ | ✅ | G18 |
+| Association key propagation | ✅ | ☐ | ☐ | ✅ | G18 |
+| Upsert `DO UPDATE` (MySQL form in B) | ✅ | ☐ | ☐ | ✅ | G17, G32 |
+| Upsert `DO NOTHING` (MySQL form in B) | ✅ | ☐ | ☐ | ✅ | G17, G32 |
+| Savepoints | ✅ | ☐ | ☐ | ✅ | G11 |
+| `AutoMigrate` create | ✅ | ☐ | ☐ | ✅ | G19 |
+| `AutoMigrate` incremental, idempotent second run | ✅ | ☐ | ☐ | ✅ | G19, G33 |
+| Column comments (`COMMENT ON COLUMN`) | ✅ | ☐ | ☐ | ✅ | G19 |
+| Error translation (`23505`/`23503`/`23514`) | ✅ | ☐ | ☐ | ✅ | G20 |
+| `uint64` boundary (`numeric(20,0)`) | ✅ | ☐ | ☐ | ✅ | G15, G22 |
+| Text-valued `numeric`/`jsonb` scans | ✅ | ☐ | ☐ | ✅ | G15, G22 |
+| `vector` text round trip | ☐ | ☐ | ☐ | ☐ | G15, G22 |
 | Empty string vs NULL (A-mode semantics) | — | — | — | ☐ | G31 |
 
 ---

@@ -285,24 +285,42 @@ GORM uses `RETURNING` when the dialect lists it in `CreateClauses`:
 - `Update`/`Delete` do **not** add `RETURNING` to their clause lists: this dialect exposes no
   `clause.Returning` contract for them, and adding it would change `RowsAffected` handling for no benefit.
   Enhancements are M3 at most.
+- **B-compatibility boundary (verified live on 7.0.0, build 2397a86f):** the server rejects `RETURNING`
+  on `INSERT … ON DUPLICATE KEY UPDATE` with SQLSTATE `0A000` ("RETURNING clause is not yet supported
+  whithin INSERT ON DUPLICATE KEY UPDATE statement"). The B-mode conflict builder therefore drops the
+  `RETURNING` clause before it is built, which keeps the statement valid and makes GORM use the execute
+  path, so `RowsAffected` stays correct. The unavoidable consequence is documented in §5.6: an upsert in a
+  B database cannot read database-generated values back.
 
 ### 5.6 Upsert
 
 GORM's `ON CONFLICT` builder already emits PostgreSQL syntax, including `(columns)` targets,
-`TargetWhere`, `SET` assignments and `DO NOTHING`. The dialect registers no builder of its own.
+`TargetWhere`, `SET` assignments and `DO NOTHING`. That form is used in every mode except B.
 
-Documented boundary: openGauss 7.0.0 LTS lists `INSERT … ON CONFLICT` as new, and the sibling driver's
-live run reported a B-compatibility database rejecting it with SQLSTATE `0A000`. Until the acceptance
-matrix proves each target version, the dialect **emits the statement and lets the server judge it** rather
-than gating on the version banner:
+**B compatibility (verified live, 7.0.0 build 2397a86f, database `risdb`):** the server rejects
+`INSERT … ON CONFLICT` with SQLSTATE `0A000` ("INSERT ON CONFLICT is not supported in B_FORMAT") and
+accepts MySQL's `ON DUPLICATE KEY UPDATE` instead. `Initialize` therefore installs a replacement builder
+(`ClauseBuilders["ON CONFLICT"]`) when the database reports `datcompatibility = B`. The translation is
+deliberately narrow, because a half-rewritten conflict clause is worse than a rejected one:
 
-- A rejected upsert fails before any row is written, so the failure is loud, not silent corruption.
-- The banner is a weak signal (`server_version` is a hard-coded `9.2.4`; forks such as MogDB report their
-  own product), so a version gate would block working deployments on a parse result the driver itself
-  records as best-effort.
-- If a supported target proves to reject `ON CONFLICT`, the fallback (`MERGE`, or B-mode
-  `ON DUPLICATE KEY UPDATE`) is scoped as G32 in the development plan and must ship before that target is
-  claimed.
+- `Columns` (the conflict target) is accepted and ignored: `ON DUPLICATE KEY UPDATE` has no target, and the
+  row is identified by the primary or unique key. This is the only silent acceptance, and it matches the
+  MySQL statement's semantics rather than weakening them.
+- `excluded.<column>` becomes `VALUES(<column>)`.
+- `DoNothing` becomes a self-assignment of the primary key (`"id"="id"`), the MySQL form of a no-op.
+  `INSERT IGNORE` cannot be produced from a clause builder because it changes the statement prefix.
+- `UpdateAll` (what `Save` uses) and `DoUpdates` map directly, including expressions and `clause.Expr`
+  values.
+- `Where`, `TargetWhere` and `OnConstraint` have **no** MySQL equivalent, so the builder returns
+  `errUpsertUnsupported` instead of dropping them. The statement is never sent.
+- `RETURNING` is dropped, because the server rejects the combination (§5.5). `Save` of rows that already
+  carry their key is unaffected; an upsert that relies on a generated key leaves it unset. That is a
+  server limitation, recorded in R15, not an emulation choice.
+
+For every other mode the dialect registers no builder and **emits the statement and lets the server judge
+it** rather than gating on the version banner: a rejected upsert fails before any row is written, and the
+banner is a weak signal (`server_version` is a hard-coded `9.2.4`; forks such as MogDB report their own
+product).
 
 ---
 
@@ -379,6 +397,11 @@ openGauss-specific types are reachable through the `type:` tag and stay text-val
   parameters with a zone offset. There is no `ParseTime` setting to get wrong.
 - **Empty string in an A-compatibility database equals NULL.** That is server semantics; the dialect does
   not emulate or mask it. Documented as a boundary in the README and the compatibility matrix (M2).
+- **`uint64` above `MaxInt64` is sent as text.** `database/sql`'s default converter rejects such a value
+  ("uint64 values with high bit set are not supported"), so `BindVarTo` rewrites exactly that value into its
+  decimal text form, which the server converts to `numeric`. This is the only parameter rewriting the
+  dialect performs, and it is what makes the documented `uint64` → `numeric(20,0)` mapping usable
+  (verified live with `18446744073709551615`).
 
 ---
 
@@ -403,9 +426,10 @@ openGauss catalogs, not copied blindly.
 | `GetIndexes` | `pg_index`/`pg_class`/`pg_attribute`; the generic implementation reports "not supported" |
 | `DropIndex`, `RenameIndex` | the generic forms are MySQL's `DROP INDEX name ON table` and `ALTER TABLE … RENAME INDEX` |
 | `TableType` | the generic implementation reports "not supported" |
-| `ColumnTypes` | the generic implementation only exposes driver metadata: **no nullability, default, primary key, unique or comment**, and the driver reports unknown nullability by design. The override queries `information_schema.columns` (name, nullable, udt type, length, precision, scale, default) plus `pg_description` for comments, and merges the driver's `DatabaseTypeName` where it is more specific |
+| `ColumnTypes` | the generic implementation only exposes driver metadata: **no nullability, default, primary key, unique or comment**, and the driver reports unknown nullability by design. The override reads `information_schema.columns` (name, nullability, length, precision, scale, datetime precision, default, identity) plus `format_type(atttypid, atttypmod)` for the full type spelling and `pg_description` for comments, then merges `table_constraints`/`key_column_usage` for the primary-key and single-column unique flags |
 | `CreateTable` / `AddColumn` | comments are separate DDL: openGauss has no inline column comment, so the override emits `COMMENT ON COLUMN … IS …` after the table/column exists |
-| `MigrateColumn` | normalizes the live column before GORM's comparison: internal names map to generated spellings (`int8`→`bigint`, `int4`→`integer`, `int2`→`smallint`, `bool`→`boolean`, `float4`→`real`, `float8`→`double precision`, `bpchar`→`char`, `serial*`→its base integer), and `Length()` is honored only for text bases. Primary keys are skipped, as in the PostgreSQL driver, so a `serial` key is never rewritten |
+| `MigrateColumn` | normalizes the live column before GORM's comparison: `format_type` spellings map to the generated ones (`character varying(n)`→`varchar(n)`, `character(n)`→`char(n)`, `timestamp(n) with time zone`→`timestamptz(n)`), precision is compared only when the model declares one, and primary keys are skipped as in the PostgreSQL driver, so a `serial` key is never rewritten. Comments are synced separately by `COMMENT ON COLUMN` |
+| `AlterColumn` | the generic form emits `ALTER COLUMN … TYPE` without a cast, which openGauss rejects when a conversion is needed. The override compares exact normalized type names, emits `TYPE … USING col::type`, maps a serial type to its integer base (a serial is not an ALTER target), and renders defaults as literals because DDL cannot take bind parameters |
 
 Additional rules:
 
@@ -421,6 +445,12 @@ Additional rules:
 - `MigrateColumn` must be idempotent: the acceptance test runs `AutoMigrate` twice and asserts the second
   run emits no `ALTER` (the failure mode the sibling KingbaseES project hit live).
 - AutoMigrate never creates named types, extensions or arrays.
+- **Boolean literal defaults cannot be compared.** Verified live: `pg_get_expr` and
+  `information_schema.columns.column_default` record `DEFAULT true`, `DEFAULT false` and `DEFAULT 'true'`
+  all as the text `false`, while the server applies the correct value at insert time. The dialect therefore
+  reports the declared default for a boolean column whose live default is that unresolved literal, so
+  AutoMigrate neither churns nor silently drops it. A genuine change of a boolean default is not detected
+  automatically; that is recorded as R16 and reported upstream.
 
 ---
 
@@ -563,7 +593,7 @@ Rules:
 | # | Risk/question | Mitigation |
 | --- | --- | --- |
 | R1 | `[]byte` parameters arrive as text, so binary `bytea` writes fail or mangle | Ship `Bytea` (§6.2), test NUL and non-UTF-8 payloads, document the symptom; do not rewrite `[]byte` pool-wide |
-| R2 | `ON CONFLICT` is only documented from 7.0.0 LTS and is rejected in a B-mode database live | Emit it and surface the server SQLSTATE (a pre-DML failure); scope the `MERGE`/`ON DUPLICATE KEY UPDATE` fallback as G32; never gate on a banner that is best-effort |
+| R2 | `ON CONFLICT` is only documented from 7.0.0 LTS and is rejected in a B-mode database live | B databases get a verified `ON DUPLICATE KEY UPDATE` builder (§5.6) with a fail-closed path for shapes MySQL cannot express; every other mode emits the statement and surfaces the server SQLSTATE (a pre-DML failure); never gate on a banner that is best-effort |
 | R3 | No `LastInsertId` | `RETURNING` only; no `MAX(id)`, no replay, no switch that silently drops keys |
 | R4 | Driver metadata reports internal type names; the migrator would emit a spurious `ALTER` on every second `AutoMigrate` | Alias-normalized column view, primary keys skipped, and an integration test that runs `AutoMigrate` twice (§7) |
 | R5 | openGauss' PostgreSQL 9.2-era catalog may lack PG 10+ columns and syntax used by the PostgreSQL driver (`identity_increment`, `CREATE INDEX IF NOT EXISTS`) | Select only verified columns, detect serial through `nextval(...)`, verify each DDL form live, keep a fallback spelling per rejected form |
@@ -576,6 +606,9 @@ Rules:
 | R12 | The driver is v0.1.0 (pre-1.0) and its API may change | Pin the version, depend only on `NewConnector`/`DetectServerVersion`/`Error`/`ServerVersion`, and re-run the matrix on every upgrade |
 | R13 | A lost `COMMIT` answer has an unknown outcome | Never retried; documented; error translation returns the driver error unchanged |
 | R14 | Users expect dolphin, CE, logical replication or oGRAC support | Named explicitly as non-goals (§1.3); no partial or guessed support |
+| R15 | A B-compatibility database rejects `RETURNING` on `INSERT … ON DUPLICATE KEY UPDATE` (SQLSTATE `0A000`, live) | The B-mode conflict builder drops `RETURNING` (§5.5); the dialect reads back no generated value for an upsert, `RowsAffected` stays correct, and `Save` of rows that carry their key is unaffected. Reported upstream, not emulated |
+| R16 | A boolean literal column default is recorded as the text `false` whatever its value (live, `pg_get_expr` and `column_default`) | Report the declared default for that unresolved literal (§7) so AutoMigrate is stable; a real default change on a boolean column needs manual DDL. Reported upstream |
+| R17 | `database/sql` rejects a `uint64` above `MaxInt64` before the driver sees it | `BindVarTo` sends that one value as decimal text (§6.2), verified live at the `18446744073709551615` boundary; documented as the only parameter rewriting |
 
 ---
 

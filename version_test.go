@@ -1,0 +1,35 @@
+package opengauss
+
+import "testing"
+
+func TestParseServerVersion(t *testing.T) {
+	cases := []struct {
+		name        string
+		raw         string
+		wantString  string
+		wantProduct string
+	}{
+		{name: "banner", raw: "(openGauss 7.0.0 build 2397a86f) compiled at 2026-09-24", wantString: "7.0.0", wantProduct: "openGauss"},
+		{name: "release candidate", raw: "openGauss 6.0.0-RC1 build 1234", wantString: "6.0.0", wantProduct: "openGauss"},
+		{name: "short form", raw: "7.0.0", wantString: "7.0.0"},
+		{name: "two components", raw: "5.1", wantString: "5.1.0"},
+		{name: "other product", raw: "MogDB 5.0.0 (openGauss fork)", wantString: "5.0.0", wantProduct: "MogDB"},
+		{name: "empty", raw: "", wantString: ""},
+		{name: "no release", raw: "openGauss", wantString: ""},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			version := parseServerVersion(testCase.raw)
+			if got := version.String(); got != testCase.wantString {
+				t.Fatalf("String() = %q, want %q", got, testCase.wantString)
+			}
+			if got := version.product; got != testCase.wantProduct {
+				t.Fatalf("product = %q, want %q", got, testCase.wantProduct)
+			}
+			if version.raw != testCase.raw {
+				t.Fatalf("raw = %q, want the input preserved", version.raw)
+			}
+		})
+	}
+}

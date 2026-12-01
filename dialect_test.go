@@ -1,0 +1,201 @@
+package opengauss
+
+import (
+	"errors"
+	"math"
+	"strings"
+	"testing"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+func TestQuoteTo(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "users", want: `"users"`},
+		{in: "public.users", want: `"public"."users"`},
+		{in: `weird"name`, want: `"weird""name"`},
+		{in: "", want: ""},
+		{in: "*", want: "*"},
+		{in: `"already"`, want: `"already"`},
+		{in: "`backtick`", want: "`backtick`"},
+		{in: "[bracket]", want: "[bracket]"},
+	}
+
+	dialector := &Dialector{Config: &Config{}}
+	for _, testCase := range cases {
+		var builder strings.Builder
+		dialector.QuoteTo(&builder, testCase.in)
+		if got := builder.String(); got != testCase.want {
+			t.Fatalf("QuoteTo(%q) = %q, want %q", testCase.in, got, testCase.want)
+		}
+	}
+}
+
+func TestBindVarToNumbersPlaceholders(t *testing.T) {
+	dialector := &Dialector{Config: &Config{}}
+	stmt := &gorm.Statement{}
+	var builder strings.Builder
+
+	stmt.Vars = append(stmt.Vars, 1)
+	dialector.BindVarTo(&builder, stmt, 1)
+	stmt.Vars = append(stmt.Vars, "two")
+	dialector.BindVarTo(&builder, stmt, "two")
+
+	if got, want := builder.String(), "$1$2"; got != want {
+		t.Fatalf("placeholders = %q, want %q", got, want)
+	}
+}
+
+func TestBindVarToSendsLargeUint64AsText(t *testing.T) {
+	dialector := &Dialector{Config: &Config{}}
+	var builder strings.Builder
+
+	stmt := &gorm.Statement{Vars: []interface{}{uint64(math.MaxUint64)}}
+	dialector.BindVarTo(&builder, stmt, uint64(math.MaxUint64))
+	if got, want := stmt.Vars[0], "18446744073709551615"; got != want {
+		t.Fatalf("bound value = %v, want %v", got, want)
+	}
+
+	small := &gorm.Statement{Vars: []interface{}{uint64(7)}}
+	dialector.BindVarTo(&builder, small, uint64(7))
+	if got, want := small.Vars[0], uint64(7); got != want {
+		t.Fatalf("a value that fits was rewritten: %v", got)
+	}
+}
+
+func TestExplainRendersNumericPlaceholders(t *testing.T) {
+	dialector := &Dialector{Config: &Config{}}
+	rendered := dialector.Explain(`SELECT * FROM "og_items" WHERE "id" = $1 AND "name" = $2`, 42, "x")
+
+	if strings.Contains(rendered, "$1") || strings.Contains(rendered, "$2") {
+		t.Fatalf("Explain left a placeholder in place: %s", rendered)
+	}
+	if !strings.Contains(rendered, "42") || !strings.Contains(rendered, "x") {
+		t.Fatalf("Explain dropped a value: %s", rendered)
+	}
+}
+
+func TestSavePointStatements(t *testing.T) {
+	db, dialector, pool := openStubDB(t, "", "")
+
+	if err := dialector.SavePoint(db, "sp_one"); err != nil {
+		t.Fatalf("SavePoint: %v", err)
+	}
+	if err := dialector.RollbackTo(db, "sp_one"); err != nil {
+		t.Fatalf("RollbackTo: %v", err)
+	}
+
+	statements := pool.statements()
+	if len(statements) != 2 {
+		t.Fatalf("executed %v, want two statements", statements)
+	}
+	if want := `SAVEPOINT "sp_one"`; statements[0] != want {
+		t.Fatalf("SavePoint SQL = %q, want %q", statements[0], want)
+	}
+	if want := `ROLLBACK TO SAVEPOINT "sp_one"`; statements[1] != want {
+		t.Fatalf("RollbackTo SQL = %q, want %q", statements[1], want)
+	}
+}
+
+func TestUpsertUsesMySQLSyntaxInCompatibilityModeB(t *testing.T) {
+	db, _, _ := openStubDB(t, compatMySQL, "7.0.0")
+
+	cases := []struct {
+		name     string
+		conflict clause.OnConflict
+		want     string
+	}{
+		{
+			name: "do update",
+			conflict: clause.OnConflict{
+				Columns:   []clause.Column{{Name: "id"}},
+				DoUpdates: clause.AssignmentColumns([]string{"name"}),
+			},
+			want: `ON DUPLICATE KEY UPDATE "name"=VALUES("name")`,
+		},
+		{
+			name:     "update all",
+			conflict: clause.OnConflict{UpdateAll: true},
+			want:     `ON DUPLICATE KEY UPDATE "name"=VALUES("name")`,
+		},
+		{
+			name:     "do nothing",
+			conflict: clause.OnConflict{DoNothing: true},
+			want:     `ON DUPLICATE KEY UPDATE "id"="id"`,
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			tx := dryRun(db).Clauses(testCase.conflict).Create(&item{ID: 1, Name: "a"})
+			if tx.Error != nil {
+				t.Fatalf("Create: %v", tx.Error)
+			}
+			sql := tx.Statement.SQL.String()
+			if !strings.Contains(sql, testCase.want) {
+				t.Fatalf("SQL %q does not contain %q", sql, testCase.want)
+			}
+			if strings.Contains(sql, "ON CONFLICT") {
+				t.Fatalf("SQL %q kept the PostgreSQL conflict syntax", sql)
+			}
+		})
+	}
+}
+
+func TestUpsertFailsClosedForUnsupportedShape(t *testing.T) {
+	db, _, _ := openStubDB(t, compatMySQL, "7.0.0")
+
+	tx := dryRun(db).Clauses(clause.OnConflict{OnConstraint: "og_items_pkey", DoNothing: true}).
+		Create(&item{ID: 1})
+	if !errors.Is(tx.Error, errUpsertUnsupported) {
+		t.Fatalf("error = %v, want errUpsertUnsupported", tx.Error)
+	}
+}
+
+func TestUpsertUsesStandardSyntaxWhenModeIsUnknown(t *testing.T) {
+	db, _, _ := openStubDB(t, "", "")
+
+	tx := dryRun(db).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"name"}),
+	}).Create(&item{ID: 1, Name: "a"})
+	if tx.Error != nil {
+		t.Fatalf("Create: %v", tx.Error)
+	}
+
+	sql := tx.Statement.SQL.String()
+	if !strings.Contains(sql, `ON CONFLICT ("id") DO UPDATE SET`) {
+		t.Fatalf("SQL %q lacks the standard ON CONFLICT form", sql)
+	}
+	if !strings.Contains(sql, `"excluded"."name"`) {
+		t.Fatalf("SQL %q lacks the excluded reference", sql)
+	}
+}
+
+func TestUpsertDropsReturningInCompatibilityModeB(t *testing.T) {
+	db, _, _ := openStubDB(t, compatMySQL, "7.0.0")
+
+	tx := dryRun(db).Clauses(clause.OnConflict{DoNothing: true}).Create(&item{Name: "a"})
+	if tx.Error != nil {
+		t.Fatalf("Create: %v", tx.Error)
+	}
+	if sql := tx.Statement.SQL.String(); strings.Contains(sql, "RETURNING") {
+		t.Fatalf("upsert kept RETURNING, which the server rejects: %s", sql)
+	}
+}
+
+func TestInsertKeepsReturningInCompatibilityModeB(t *testing.T) {
+	db, _, _ := openStubDB(t, compatMySQL, "7.0.0")
+
+	tx := dryRun(db).Create(&item{Name: "a"})
+	if tx.Error != nil {
+		t.Fatalf("Create: %v", tx.Error)
+	}
+	if sql := tx.Statement.SQL.String(); !strings.Contains(sql, "RETURNING") {
+		t.Fatalf("plain insert lost RETURNING, so generated keys cannot be read: %s", sql)
+	}
+}
