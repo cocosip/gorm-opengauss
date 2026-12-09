@@ -198,3 +198,47 @@ func TestInsertKeepsReturningInCompatibilityModeB(t *testing.T) {
 		t.Fatalf("plain insert lost RETURNING, so generated keys cannot be read: %s", sql)
 	}
 }
+
+func TestUpsertMySQLValueShapes(t *testing.T) {
+	db, _, _ := openStubDB(t, compatMySQL, "7.0.0")
+
+	// A literal is bound as a parameter.
+	literal := dryRun(db).Clauses(clause.OnConflict{
+		DoUpdates: clause.Assignments(map[string]any{"name": "literal"}),
+	}).Create(&item{Name: "a"})
+	if literal.Error != nil {
+		t.Fatalf("Create: %v", literal.Error)
+	}
+	if sql := literal.Statement.SQL.String(); !strings.Contains(sql, `ON DUPLICATE KEY UPDATE "name"=$`) {
+		t.Fatalf("a literal assignment was not bound: %s", sql)
+	}
+
+	// A column reference is quoted, not treated as the excluded row.
+	reference := dryRun(db).Clauses(clause.OnConflict{
+		DoUpdates: clause.Assignments(map[string]any{"name": clause.Column{Name: "other"}}),
+	}).Create(&item{Name: "a"})
+	if reference.Error != nil {
+		t.Fatalf("Create: %v", reference.Error)
+	}
+	if sql := reference.Statement.SQL.String(); !strings.Contains(sql, `ON DUPLICATE KEY UPDATE "name"="other"`) {
+		t.Fatalf("a column reference was not quoted: %s", sql)
+	}
+}
+
+func TestUpsertDoNothingNeedsAColumn(t *testing.T) {
+	db, _, _ := openStubDB(t, compatMySQL, "7.0.0")
+
+	err := dryRun(db).Table("bare_rows").Clauses(clause.OnConflict{DoNothing: true}).
+		Create(map[string]any{"id": 1}).Error
+	if !errors.Is(err, errUpsertNeedsColumn) {
+		t.Fatalf("error = %v, want errUpsertNeedsColumn", err)
+	}
+}
+
+func TestUpsertBuilderIgnoresUnrelatedClauses(t *testing.T) {
+	statement := &gorm.Statement{}
+	buildOnConflictMySQL(clause.Clause{Expression: clause.Expr{SQL: "unrelated"}}, statement)
+	if statement.SQL.Len() != 0 {
+		t.Fatalf("the builder wrote %q for an unrelated expression", statement.SQL.String())
+	}
+}

@@ -14,8 +14,13 @@ func TestParseServerVersion(t *testing.T) {
 		{name: "short form", raw: "7.0.0", wantString: "7.0.0"},
 		{name: "two components", raw: "5.1", wantString: "5.1.0"},
 		{name: "other product", raw: "MogDB 5.0.0 (openGauss fork)", wantString: "5.0.0", wantProduct: "MogDB"},
+		{name: "product with digits", raw: "MogDB_2 5.0.0", wantString: "5.0.0", wantProduct: "MogDB_2"},
+		{name: "single component", raw: "7", wantString: "7.0.0"},
+		{name: "non-numeric component", raw: "7.x.1", wantString: "7.0.0"},
+		{name: "overflowing component", raw: "99999999999999999999", wantString: "0.0.0"},
 		{name: "empty", raw: "", wantString: ""},
 		{name: "no release", raw: "openGauss", wantString: ""},
+		{name: "no digits", raw: "seven", wantString: ""},
 	}
 
 	for _, testCase := range cases {

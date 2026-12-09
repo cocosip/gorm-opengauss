@@ -20,6 +20,7 @@ type dataTypes struct {
 	Ratio     float32
 	Amount    float64
 	Exact     float64 `gorm:"precision:12;scale:4"`
+	ExactSize float64 `gorm:"precision:10"`
 	Sized     string  `gorm:"size:50"`
 	Unlimited string
 	Flag      bool
@@ -51,6 +52,7 @@ func TestDataTypeOf(t *testing.T) {
 		{"Ratio", "double precision"},
 		{"Amount", "double precision"},
 		{"Exact", "numeric(12,4)"},
+		{"ExactSize", "numeric(10)"},
 		{"Sized", "varchar(50)"},
 		{"Unlimited", "text"},
 		{"Flag", "boolean"},
@@ -102,5 +104,45 @@ func TestAutoIncrementFallbackForUnsigned64(t *testing.T) {
 
 	if got := dialector.DataTypeOf(parsed.LookUpField("ID")); got != "bigserial" {
 		t.Fatalf("uint64 key = %q, want bigserial (serial columns cap at 2^63-1)", got)
+	}
+}
+
+func TestAutoIncrementSerialWidths(t *testing.T) {
+	dialector := &Dialector{Config: &Config{}}
+	cases := []struct {
+		name  string
+		model interface{}
+		want  string
+	}{
+		{name: "int8", model: &struct {
+			ID int8 `gorm:"primaryKey;autoIncrement"`
+		}{}, want: "smallserial"},
+		{name: "int16", model: &struct {
+			ID int16 `gorm:"primaryKey;autoIncrement"`
+		}{}, want: "smallserial"},
+		{name: "int32", model: &struct {
+			ID int32 `gorm:"primaryKey;autoIncrement"`
+		}{}, want: "serial"},
+		{name: "int64", model: &struct {
+			ID int64 `gorm:"primaryKey;autoIncrement"`
+		}{}, want: "bigserial"},
+		{name: "uint8", model: &struct {
+			ID uint8 `gorm:"primaryKey;autoIncrement"`
+		}{}, want: "smallserial"},
+		{name: "uint16", model: &struct {
+			ID uint16 `gorm:"primaryKey;autoIncrement"`
+		}{}, want: "serial"},
+		{name: "uint32", model: &struct {
+			ID uint32 `gorm:"primaryKey;autoIncrement"`
+		}{}, want: "bigserial"},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			parsed := requireSchema(t, testCase.model)
+			if got := dialector.DataTypeOf(parsed.LookUpField("ID")); got != testCase.want {
+				t.Fatalf("DataTypeOf(ID) = %q, want %q", got, testCase.want)
+			}
+		})
 	}
 }

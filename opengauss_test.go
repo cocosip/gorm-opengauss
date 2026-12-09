@@ -141,3 +141,50 @@ func equalStrings(got, want []string) bool {
 	}
 	return true
 }
+
+// customNamer is a schema.Namer that is not a schema.NamingStrategy, so Apply
+// must leave it untouched.
+type customNamer struct{ schema.NamingStrategy }
+
+func (customNamer) TableName(string) string { return "custom" }
+
+func TestApplyFillsOnlyZeroIdentifierLimits(t *testing.T) {
+	pointer := &schema.NamingStrategy{}
+	if _, err := gorm.Open(New(Config{Conn: &stubPool{}, SkipInitializeWithVersion: true}),
+		&gorm.Config{NamingStrategy: pointer}); err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if pointer.IdentifierMaxLength != defaultIdentifierLength {
+		t.Fatalf("pointer strategy limit = %d", pointer.IdentifierMaxLength)
+	}
+
+	value := schema.NamingStrategy{}
+	db, err := gorm.Open(New(Config{Conn: &stubPool{}, SkipInitializeWithVersion: true}),
+		&gorm.Config{NamingStrategy: value})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	filled, ok := db.NamingStrategy.(schema.NamingStrategy)
+	if !ok || filled.IdentifierMaxLength != defaultIdentifierLength {
+		t.Fatalf("value strategy = %#v", db.NamingStrategy)
+	}
+	if value.IdentifierMaxLength != 0 {
+		t.Fatalf("the caller's value strategy was mutated")
+	}
+
+	db, err = gorm.Open(New(Config{Conn: &stubPool{}, SkipInitializeWithVersion: true}),
+		&gorm.Config{NamingStrategy: customNamer{}})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if _, ok := db.NamingStrategy.(customNamer); !ok {
+		t.Fatalf("a custom namer was replaced by %T", db.NamingStrategy)
+	}
+}
+
+func TestConfigValidateRejectsNil(t *testing.T) {
+	var config *Config
+	if err := config.validate(); err == nil {
+		t.Fatal("a nil Config was accepted")
+	}
+}
