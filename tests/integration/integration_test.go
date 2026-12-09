@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	obdriver "github.com/cocosip/go-opengauss"
 	"github.com/cocosip/gorm-opengauss"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -90,6 +91,24 @@ type vectorDocument struct {
 }
 
 func (vectorDocument) TableName() string { return "og_it_vectors" }
+
+// rawDocument carries a plain []byte on a bytea column: since driver v0.1.3 a
+// []byte parameter is a bytea value, so opengauss.Bytea is no longer required.
+type rawDocument struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Data []byte `gorm:"type:bytea"`
+}
+
+func (rawDocument) TableName() string { return "og_it_raw_documents" }
+
+// arrayDocument carries the driver's typed arrays behind a column tag.
+type arrayDocument struct {
+	ID    uint64               `gorm:"primaryKey"`
+	Nums  obdriver.Int64Array  `gorm:"type:bigint[]"`
+	Names obdriver.StringArray `gorm:"type:text[]"`
+}
+
+func (arrayDocument) TableName() string { return "og_it_arrays" }
 
 // migrationV1 and migrationV2 describe the same table before and after an
 // incremental AutoMigrate: a widened column and two new ones.
@@ -174,7 +193,8 @@ func dropTables() {
 	}
 	for _, table := range []string{
 		"og_it_invoice_lines", "og_it_invoices", "og_it_counters", "og_it_documents",
-		"og_it_vectors", "og_it_migrations", "og_it_ledgers", "og_it_accounts",
+		"og_it_vectors", "og_it_arrays", "og_it_raw_documents", "og_it_migrations",
+		"og_it_ledgers", "og_it_accounts",
 	} {
 		_ = db.Exec("DROP TABLE IF EXISTS " + table + " CASCADE").Error
 	}
@@ -426,7 +446,9 @@ func TestOpenGaussAutoMigrateIsIdempotent(t *testing.T) {
 	}
 	for _, statement := range caps.statements() {
 		trimmed := strings.ToUpper(strings.TrimSpace(statement))
-		if strings.HasPrefix(trimmed, "ALTER TABLE") {
+		// A repeated AutoMigrate must not re-issue DDL of any kind, including the
+		// column comments it emitted on the first run.
+		if strings.HasPrefix(trimmed, "ALTER TABLE") || strings.HasPrefix(trimmed, "COMMENT ON") {
 			t.Fatalf("a second AutoMigrate emitted %q", statement)
 		}
 	}
@@ -873,5 +895,89 @@ func TestOpenGaussVectorDistanceOperators(t *testing.T) {
 	}
 	if same == other {
 		t.Fatalf("<=> returned %q for both vectors; the documented boundary changed", same)
+	}
+}
+
+// TestOpenGaussBytesBindWithoutBytea pins the driver v0.1.3 change: a []byte
+// parameter is written in the bytea hex form, so a plain []byte column needs no
+// wrapper type.
+func TestOpenGaussBytesBindWithoutBytea(t *testing.T) {
+	requireDSN(t)
+	dropTables()
+	if err := db.AutoMigrate(&rawDocument{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	original := rawDocument{Data: []byte{0x00, 0xff, 0x41, 0x00}}
+	if err := db.Create(&original).Error; err != nil {
+		t.Fatalf("Create a raw []byte on bytea (driver v0.1.3 or newer): %v", err)
+	}
+	if original.ID == 0 {
+		t.Fatalf("the key was not populated")
+	}
+
+	var loaded rawDocument
+	if err := db.First(&loaded, original.ID).Error; err != nil {
+		t.Fatalf("First: %v", err)
+	}
+	if !bytes.Equal(loaded.Data, original.Data) {
+		t.Fatalf("bytea round trip = % x, want % x", loaded.Data, original.Data)
+	}
+
+	// Values that are valid UTF-8 must survive unchanged too; the driver sends
+	// them in the same hex form.
+	text := rawDocument{Data: []byte("plain text")}
+	if err := db.Create(&text).Error; err != nil {
+		t.Fatalf("Create a text payload: %v", err)
+	}
+	var loadedText rawDocument
+	if err := db.First(&loadedText, text.ID).Error; err != nil {
+		t.Fatalf("First: %v", err)
+	}
+	if string(loadedText.Data) != "plain text" {
+		t.Fatalf("text payload = %q", loadedText.Data)
+	}
+}
+
+// TestOpenGaussArrayRoundTrip pins the driver's typed arrays through a column
+// tag, and that AutoMigrate leaves the array columns alone on a second run.
+func TestOpenGaussArrayRoundTrip(t *testing.T) {
+	requireDSN(t)
+	dropTables()
+	if err := db.AutoMigrate(&arrayDocument{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	created := arrayDocument{
+		Nums:  obdriver.Int64Array{1, 2, 3},
+		Names: obdriver.StringArray{"a", "b c"},
+	}
+	if err := db.Create(&created).Error; err != nil {
+		t.Fatalf("Create arrays: %v", err)
+	}
+	if created.ID == 0 {
+		t.Fatalf("the key was not populated")
+	}
+
+	var loaded arrayDocument
+	if err := db.First(&loaded, created.ID).Error; err != nil {
+		t.Fatalf("First: %v", err)
+	}
+	if !reflect.DeepEqual(loaded.Nums, created.Nums) {
+		t.Fatalf("bigint[] round trip = %v, want %v", loaded.Nums, created.Nums)
+	}
+	if !reflect.DeepEqual(loaded.Names, created.Names) {
+		t.Fatalf("text[] round trip = %v, want %v", loaded.Names, created.Names)
+	}
+
+	caps.reset()
+	if err := db.AutoMigrate(&arrayDocument{}); err != nil {
+		t.Fatalf("second AutoMigrate: %v", err)
+	}
+	for _, statement := range caps.statements() {
+		trimmed := strings.ToUpper(strings.TrimSpace(statement))
+		if strings.HasPrefix(trimmed, "ALTER TABLE") || strings.HasPrefix(trimmed, "COMMENT ON") {
+			t.Fatalf("a repeated AutoMigrate emitted %q", statement)
+		}
 	}
 }
