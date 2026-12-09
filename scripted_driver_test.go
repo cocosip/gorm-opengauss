@@ -15,10 +15,11 @@ import (
 // and records the statements it received. Tests use it for the paths that need a
 // real *sql.DB (the startup probe and WithConn) without a server.
 type scriptedDriver struct {
-	mu      sync.Mutex
-	queries []string
-	answer  func(query string) (columns []string, rows [][]driver.Value, err error)
-	execErr error
+	mu       sync.Mutex
+	queries  []string
+	answer   func(query string) (columns []string, rows [][]driver.Value, err error)
+	queryErr error
+	execErr  error
 }
 
 var (
@@ -89,6 +90,9 @@ func (c *scriptedConn) Ping(context.Context) error { return nil }
 
 func (c *scriptedConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	c.target.record(query)
+	if c.target.queryErr != nil {
+		return nil, c.target.queryErr
+	}
 	columns, rows, err := c.target.answer(query)
 	if err != nil {
 		return nil, err

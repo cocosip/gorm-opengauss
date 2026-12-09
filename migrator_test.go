@@ -7,6 +7,7 @@ import (
 
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/migrator"
+	"gorm.io/gorm/schema"
 )
 
 func TestDefaultValueExpressionRendersLiteral(t *testing.T) {
@@ -23,6 +24,16 @@ func TestDefaultValueExpressionRendersLiteral(t *testing.T) {
 	}
 	if strings.Contains(expression.SQL, "$") {
 		t.Fatalf("DDL default kept a bind placeholder: %q", expression.SQL)
+	}
+}
+
+func TestDefaultValueExpressionKeepsARawExpression(t *testing.T) {
+	db, dialector, _ := openStubDB(t, "", "")
+	m := Migrator{Migrator: migratorBase(db, dialector), dialector: dialector}
+
+	expression, ok := m.defaultValueExpression(&schema.Field{DefaultValue: "(1 = 1)"}).(clause.Expr)
+	if !ok || expression.SQL != "(1 = 1)" {
+		t.Fatalf("defaultValueExpression = %#v", expression)
 	}
 }
 

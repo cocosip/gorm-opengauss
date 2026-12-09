@@ -520,3 +520,108 @@ func TestMigratorFailurePaths(t *testing.T) {
 		t.Fatalf("RenameIndex error = %v", err)
 	}
 }
+
+// openCatalogDBWithQueryError opens the scripted catalog with every query
+// failing, so the catalog-error paths are reachable.
+func openCatalogDBWithQueryError(t *testing.T, cat *catalog, queryErr error) *gorm.DB {
+	t.Helper()
+	sqlDB, target := openScriptedDB(t, cat.answer)
+	target.queryErr = queryErr
+	db, err := gorm.Open(New(Config{Conn: sqlDB, SkipInitializeWithVersion: true}),
+		&gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	return db
+}
+
+func TestCatalogQueryFailuresSurface(t *testing.T) {
+	boom := errors.New("catalog down")
+	cat := &catalog{}
+	db := openCatalogDBWithQueryError(t, cat, boom)
+
+	if _, err := db.Migrator().ColumnTypes(&user{}); !errors.Is(err, boom) {
+		t.Fatalf("ColumnTypes error = %v", err)
+	}
+	if _, err := db.Migrator().GetIndexes(&user{}); !errors.Is(err, boom) {
+		t.Fatalf("GetIndexes error = %v", err)
+	}
+	if err := db.Migrator().AlterColumn(&user{}, "Name"); !errors.Is(err, boom) {
+		t.Fatalf("AlterColumn error = %v", err)
+	}
+	if _, err := db.Migrator().TableType(&user{}); err == nil {
+		t.Fatal("TableType accepted a failing catalog")
+	}
+
+	// The boolean helpers swallow a catalog error and report "absent".
+	if db.Migrator().HasTable(&user{}) {
+		t.Fatal("HasTable reports true on a failed query")
+	}
+	if db.Migrator().HasColumn(&user{}, "Name") {
+		t.Fatal("HasColumn reports true on a failed query")
+	}
+	if db.Migrator().HasIndex(&user{}, "idx_og_users_email") {
+		t.Fatal("HasIndex reports true on a failed query")
+	}
+	if db.Migrator().HasConstraint(&user{}, "uni_og_users_email") {
+		t.Fatal("HasConstraint reports true on a failed query")
+	}
+}
+
+func TestIndexHelpersResolveModelIndexNames(t *testing.T) {
+	cat := &catalog{count: 1}
+	db, statements := openCatalogDB(t, cat)
+
+	// The field name of a declared index resolves to the index name.
+	if !db.Migrator().HasIndex(&user{}, "Email") {
+		t.Fatal("HasIndex did not resolve a field name")
+	}
+	if err := db.Migrator().DropIndex(&user{}, "Email"); err != nil {
+		t.Fatalf("DropIndex: %v", err)
+	}
+	requireStatementContaining(t, statements(), `DROP INDEX IF EXISTS "idx_og_users_email"`)
+
+	// Both sides of a rename resolve through the model.
+	if err := db.Migrator().RenameIndex(&user{}, "Email", "idx_og_users_email"); err != nil {
+		t.Fatalf("RenameIndex: %v", err)
+	}
+	requireStatementContaining(t, statements(),
+		`ALTER INDEX "idx_og_users_email" RENAME TO "idx_og_users_email"`)
+}
+
+func TestAddColumnIgnoresAColumnWithoutComment(t *testing.T) {
+	cat := &catalog{}
+	db, statements := openCatalogDB(t, cat)
+
+	if err := db.Migrator().AddColumn(&user{}, "Email"); err != nil {
+		t.Fatalf("AddColumn: %v", err)
+	}
+	for _, statement := range statements() {
+		if strings.Contains(statement, "COMMENT ON") {
+			t.Fatalf("a column without a comment produced %q", statement)
+		}
+	}
+}
+
+func TestAlterColumnDropsNotNull(t *testing.T) {
+	cat := &catalog{columns: [][]any{
+		{"note", false, "text", nil, nil, nil, nil, "", "", "NO"},
+	}}
+	db, statements := openCatalogDB(t, cat)
+
+	if err := db.Migrator().AlterColumn(&user{}, "Note"); err != nil {
+		t.Fatalf("AlterColumn: %v", err)
+	}
+	requireStatementContaining(t, statements(), `ALTER COLUMN "note" DROP NOT NULL`)
+}
+
+func TestCreateTableHandlesEveryValue(t *testing.T) {
+	db, _, pool := openStubDB(t, "", "")
+
+	if err := db.Migrator().CreateTable(&user{}, &flagModel{}); err != nil {
+		t.Fatalf("CreateTable: %v", err)
+	}
+	statements := pool.statements()
+	requireStatementContaining(t, statements, `CREATE TABLE "og_users"`)
+	requireStatementContaining(t, statements, `CREATE TABLE "flag_models"`)
+}

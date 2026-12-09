@@ -88,6 +88,24 @@ func TestInitializeUsesAConfiguredCompatibilityMode(t *testing.T) {
 	}
 }
 
+func TestInitializeReportsAFailedConnection(t *testing.T) {
+	sqlDB, _ := openScriptedDB(t, func(string) ([]string, [][]driver.Value, error) {
+		return nil, nil, errors.New("no statement expected")
+	})
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	_, err := gorm.Open(New(Config{Conn: sqlDB, ServerVersion: "7.0.0"}),
+		&gorm.Config{Logger: logger.Discard})
+	if err == nil {
+		t.Fatal("gorm.Open accepted a closed pool")
+	}
+	if !strings.Contains(err.Error(), "open a connection") {
+		t.Fatalf("error = %v, want the connection failure", err)
+	}
+}
+
 func TestFailedInitializationLeavesTheCallersPoolUsable(t *testing.T) {
 	sqlDB, _ := openScriptedDB(t, func(string) ([]string, [][]driver.Value, error) {
 		return nil, nil, errors.New("catalog unavailable")

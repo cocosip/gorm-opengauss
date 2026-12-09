@@ -21,6 +21,7 @@ func TestParseServerVersion(t *testing.T) {
 		{name: "empty", raw: "", wantString: ""},
 		{name: "no release", raw: "openGauss", wantString: ""},
 		{name: "no digits", raw: "seven", wantString: ""},
+		{name: "product with punctuation", raw: "openGauss(x) 7.0.0", wantString: "7.0.0"},
 	}
 
 	for _, testCase := range cases {
@@ -36,5 +37,21 @@ func TestParseServerVersion(t *testing.T) {
 				t.Fatalf("raw = %q, want the input preserved", version.raw)
 			}
 		})
+	}
+}
+
+func TestIsProductToken(t *testing.T) {
+	cases := map[string]bool{
+		"openGauss":  true,
+		"MogDB_2":    true,
+		"open-Gauss": true,
+		"":           false,
+		"7up":        false,
+		"open Gauss": false,
+	}
+	for token, want := range cases {
+		if got := isProductToken(token); got != want {
+			t.Fatalf("isProductToken(%q) = %v, want %v", token, got, want)
+		}
 	}
 }

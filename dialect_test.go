@@ -242,3 +242,42 @@ func TestUpsertBuilderIgnoresUnrelatedClauses(t *testing.T) {
 		t.Fatalf("the builder wrote %q for an unrelated expression", statement.SQL.String())
 	}
 }
+
+// plainBuilder is a clause.Builder that is not a *gorm.Statement, so the
+// DO NOTHING fallback has no model to name a no-op column.
+type plainBuilder struct{ errs []error }
+
+func (b *plainBuilder) WriteByte(byte) error            { return nil }
+func (b *plainBuilder) WriteString(string) (int, error) { return 0, nil }
+func (b *plainBuilder) WriteQuoted(interface{})         {}
+func (b *plainBuilder) AddVar(clause.Writer, ...any)    {}
+func (b *plainBuilder) AddError(err error) error {
+	b.errs = append(b.errs, err)
+	return err
+}
+
+func TestUpsertDoNothingNeedsAStatement(t *testing.T) {
+	builder := &plainBuilder{}
+	buildOnConflictMySQL(clause.Clause{Expression: clause.OnConflict{DoNothing: true}}, builder)
+	if len(builder.errs) != 1 || !errors.Is(builder.errs[0], errUpsertNeedsColumn) {
+		t.Fatalf("errors = %v, want errUpsertNeedsColumn", builder.errs)
+	}
+}
+
+// noKeyItem has no primary key, so a B-mode DO NOTHING defers to its first
+// column.
+type noKeyItem struct{ Name string }
+
+func (noKeyItem) TableName() string { return "og_no_key" }
+
+func TestUpsertDoNothingFallsBackToTheFirstColumn(t *testing.T) {
+	db, _, _ := openStubDB(t, compatMySQL, "7.0.0")
+
+	result := dryRun(db).Clauses(clause.OnConflict{DoNothing: true}).Create(&noKeyItem{Name: "a"})
+	if result.Error != nil {
+		t.Fatalf("Create: %v", result.Error)
+	}
+	if sql := result.Statement.SQL.String(); !strings.Contains(sql, `ON DUPLICATE KEY UPDATE "name"="name"`) {
+		t.Fatalf("the no-op column fell back wrongly: %s", sql)
+	}
+}
