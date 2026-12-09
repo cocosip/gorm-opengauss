@@ -6,13 +6,14 @@ import (
 	"fmt"
 )
 
-// Bytea is a []byte value for a bytea column.
+// Bytea is an explicit []byte value for a bytea column.
 //
-// The driver sends every parameter as text, and []byte passes through
-// unchanged, so binding a raw []byte to bytea fails with SQLSTATE 22021 as soon
-// as the value is not valid UTF-8. Bytea carries the server's text
-// representation instead: it writes the \x hex form and accepts both \x hex and
-// raw bytes when scanning. Use it for bytea columns:
+// Since driver v0.1.3 a []byte parameter is itself a bytea value written in the
+// \x hex form, so Bytea is optional. It remains useful where the nil/empty
+// distinction must be explicit (a nil Bytea is NULL, an empty one is an empty
+// bytea) and for code written against driver v0.1.2, which sent []byte as text
+// and failed with SQLSTATE 22021 for a non-UTF-8 payload. It writes the \x hex
+// form and accepts both \x hex and raw bytes when scanning:
 //
 //	type Blob struct {
 //		ID   uint64

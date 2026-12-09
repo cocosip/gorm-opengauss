@@ -7,7 +7,7 @@ See [development.md](development.md) for implementation and acceptance status.
 - Module path: `github.com/cocosip/gorm-opengauss`; package name: `opengauss`
 - Development baseline: `gorm.io/gorm` **v1.31.2** (current latest); v1.25+ is a compatibility target,
   and support claims require a completed version matrix
-- Driver baseline: `github.com/cocosip/go-opengauss` **v0.1.2** (remote module, no `replace`)
+- Driver baseline: `github.com/cocosip/go-opengauss` **v0.1.3** (remote module, no `replace`)
 - Go version: **1.26.0**, as required by the underlying driver
 - Server targets: openGauss 7.x first (M1), then 6.x and 5.x (M2); database compatibility modes
   A/B/C/PG/D are server semantics, not separate dialect profiles
@@ -16,18 +16,19 @@ See [development.md](development.md) for implementation and acceptance status.
 
 ## 1. Background and constraints
 
-### 1.1 What the driver provides (verified against go-opengauss v0.1.2)
+### 1.1 What the driver provides (verified against go-opengauss v0.1.3)
 
 | Capability | Details | Implications for GORM |
 | --- | --- | --- |
 | Registration | Package `opengauss`, registered driver name `opengauss`, standard library only, no CGO | The dialect imports the package directly; no blank import is needed |
-| Entry points | `NewConnector(dsn string) (*Connector, error)` → `sql.OpenDB`; `NewConnectorWithDialer(dsn, dial)`; `ParseDSN(dsn) (*Config, error)` (v0.1.2, validates without opening a connection); `sql.Open("opengauss", dsn)` | `Initialize` must use the driver parser and `sql.OpenDB`; no invented DSN format |
-| Structured config | `Config` and `ParseDSN` are exported, but there is still no exported Config→Connector constructor | The dialector accepts a **DSN string only**; structured settings are expressed as DSN keys, and `ParseDSN` is the way to validate one before a pool exists (§3, D4) |
-| DSN | libpq keyword/value **and** URL (`postgres://`, `postgresql://`, `opengauss://`); comma-separated host/port lists; service file, passfile and `PG*` environment fallback; **unknown parameters are errors** | The dialect never normalizes or re-serializes a DSN; every driver rejection propagates from `Initialize` |
+| Entry points | `NewConnector(dsn string) (*Connector, error)` → `sql.OpenDB`; `NewConnectorFromConfig(cfg Config) (*Connector, error)` (v0.1.3); `NewConnectorWithDialer(dsn, dial)`; `ParseDSN(dsn) (*Config, error)` (validates without opening a connection); `sql.Open("opengauss", dsn)` | `Initialize` must use the driver parser and `sql.OpenDB`; no invented DSN format. Structured settings reach the dialector through the `Conn` field (§3, D4) |
+| Structured config | `Config` is exported and `NewConnectorFromConfig` turns it into a `Connector`, applying the same defaults and cross-field checks as `ParseDSN` (`RuntimeParams`, certificate pairs, `connect_timeout`) | `Config` still takes a DSN instead of a second driver-config field: a caller who wants structured settings builds the connector and passes `sql.OpenDB(connector)` as `Conn` |
+| DSN | libpq keyword/value **and** URL (`postgres://`, `postgresql://`, `opengauss://`); comma-separated host/port lists; service file, passfile and `PG*` environment fallback; a DSN without `user` uses the OS user name; a key that is not a connection setting becomes a startup runtime parameter (v0.1.3) | The dialect never normalizes or re-serializes a DSN; every driver rejection propagates from `Initialize` |
 | DSN defaults | `host=localhost`, `dbname` defaults to `user`, `sslmode=prefer`, `vector_types=off` | Examples must pass `sslmode` explicitly: TLS is attempted by default and never downgraded |
 | Placeholders | Extended protocol with **`$n`**; the driver does **not** rewrite `?`; statements without arguments use the simple protocol | `BindVarTo` emits `$n`; `Explain` must use the numeric-placeholder path (§5.2) |
-| Parameters in | Text representation: `string`/`[]byte` pass through unchanged, `int64`/`float64` decimal, `bool` → `1`/`0`, `time.Time` ISO with zone offset, `nil` → NULL. **`[]byte` carries text, not a binary value**. Since v0.1.2 a `driver.NamedValueChecker` on both the connection and the statement accepts `uint64`/`uint` (a value above `MaxInt64` is sent as decimal text) | A `bytea` parameter must already be `\x`-hex or escape text → the dialect ships `Bytea` (§6.2); a blanket pool-wide conversion is rejected. The dialect binds values untouched and leaves conversion to the driver |
-| Values out | Decoded by type OID: `bool`, `int2/int4/int8/oid`→`int64`, `float4/float8`→`float64`, `bytea`→`[]byte`, `date/timestamp/timestamptz`→`time.Time`; **every other type is returned as the exact server text** (numeric, JSON, UUID, interval, arrays, enums, domains) | Ordinary GORM fields work; exact decimals, JSON and vectors need text-aware fields or scanners (§6.2) |
+| Parameters in | `string` is text; `[]byte` is a `bytea` value written in the `\x` hex form (v0.1.3; v0.1.2 sent it as text); `int64`/`float64` decimal, `bool` → `1`/`0`, `time.Time` ISO with zone offset, `nil` → NULL. A `driver.NamedValueChecker` on both the connection and the statement accepts `uint64`/`uint` (a value above `MaxInt64` is sent as decimal text) | The dialect binds values untouched and leaves conversion to the driver. `Bytea` is no longer required for a `bytea` column (§6.2); it stays for the nil/empty distinction and for callers written against the older driver |
+| Values out | Decoded by type OID: `bool`, `int2/int4/int8/oid`→`int64`, `float4/float8`→`float64`, `bytea`→`[]byte`, `date/timestamp/timestamptz`→`time.Time`; **every other type is returned as the exact server text** (numeric, JSON, UUID, interval, arrays, enums, domains) | Ordinary GORM fields work; exact decimals, JSON and vectors need text-aware fields or scanners (§6.2); arrays can use the driver's typed array values |
+| Arrays | `Array(any)` and the typed values (`BoolArray`, `Int64Array`, `Float64Array`, `StringArray`, `ByteaArray`, `GenericArray`) implement `driver.Valuer` and `sql.Scanner`; encoding writes nested braces, scanning accepts one dimension | A model field of that type plus a `type:<elem>[]` tag is enough: the tag passes through `DataTypeOf` and the dialect adds no array machinery (§6.1) |
 | Generated keys | `LastInsertId` returns a typed error ("use INSERT ... RETURNING"); `INSERT ... RETURNING` is supported | Create must list `RETURNING` in its clauses and let GORM scan the result (§5.5); there is no fallback |
 | Errors | `*opengauss.Error{Severity, Code (SQLSTATE), Message, Detail, Hint, Table, Column, Constraint, …}`; `errors.As` extracts it; local failures wrap `context` causes for `errors.Is` | `Translate` maps SQLSTATE values, never message text (§8) |
 | Server version | `server_version` stays PostgreSQL-compatible (`9.2.4`); `DetectServerVersion(ctx, *sql.Conn) (ServerVersion, error)` parses the `SELECT version()` banner once per physical session and refuses to run inside a transaction | The dialect borrows one connection at `Initialize`; external pools need a declared version or one query (§4.1) |
@@ -36,13 +37,16 @@ See [development.md](development.md) for implementation and acceptance status.
 | Extensions | `CopyIn`/`CopyInWithOptions`, `COPY … TO STDOUT` through `QueryContext`, `NewListener`, `ExecuteMultiSearch`, `DetectVectorTypes`, `RegisterTLSConfig`, `RegisterGSSProvider` | Exposed through one pinned-connection helper instead of being hidden behind the `Dialector` interface (§10) |
 | Transport | `sslmode` disable/allow/prefer/require/verify-ca/verify-full, inline certificates, encrypted keys, registered TLS configs, `target_session_attrs`, `connect_timeout` | The dialect inherits the driver's policy and performs no TLS work of its own |
 
-Two driver facts shape this dialect:
+One driver fact shapes this dialect:
 
-1. **`[]byte` parameters are text.** `bytea` columns therefore need a text-encoded value (§6.2), because
-   GORM binds `schema.Bytes` fields as `[]byte`.
-2. **Column metadata uses internal type names and reports no nullability.** GORM's migrator compares
-   database type names against the spellings `DataTypeOf` generates and reads `Nullable()`; both need
-   catalog data (§7).
+**Column metadata uses internal type names and reports no nullability.** GORM's migrator compares
+database type names against the spellings `DataTypeOf` generates and reads `Nullable()`; both need
+catalog data (§7).
+
+The other fact of the v0.1.2 baseline — `[]byte` parameters are text, so `bytea` needs a wrapper — was
+removed by driver v0.1.3: a `[]byte` parameter is now a `bytea` value written in the `\x` hex form.
+`Bytea` (§6.2) stays for the explicit nil/empty distinction and for callers written against the older
+driver, but it is no longer required.
 
 ### 1.2 What the dialect must add
 
@@ -52,7 +56,8 @@ Two driver facts shape this dialect:
 4. Error translation from SQLSTATE to GORM sentinel errors.
 5. Server-version recording, with no SQL form silently gated on an unreliable banner.
 6. A documented bridge for driver extensions that GORM cannot express.
-7. A `bytea` value type, because the driver cannot bind raw bytes.
+7. An optional `bytea` value type: the driver binds `[]byte` as bytea from v0.1.3, and the type keeps the
+   nil/empty distinction explicit for callers who want it.
 
 ### 1.3 Non-goals
 
@@ -78,11 +83,11 @@ gorm-opengauss/
 ├── opengauss.go          # Config, Open(dsn), New(cfg), Dialector, Apply, Initialize
 ├── dialect.go            # QuoteTo, BindVarTo, DefaultValueOf, Explain, SavePoint, RollbackTo
 ├── datatype.go           # DataTypeOf, string/int/float/time sizing rules
-├── bytea.go              # Bytea: driver.Valuer + sql.Scanner for the text bytea parameter format
+├── bytea.go              # Bytea: optional driver.Valuer + sql.Scanner for a bytea column value
 ├── migrator.go           # Migrator: generic reuse plus openGauss catalog/index/comment helpers
 ├── error_translator.go   # SQLSTATE → gorm.ErrDuplicatedKey / ErrForeignKeyViolated / ErrCheckConstraintViolated
 ├── version.go            # banner parse, ServerVersion recording, Dialector.ServerVersion()
-├── options.go            # WithConn[T]: pinned-connection bridge for COPY/LISTEN/vector (M3)
+├── options.go            # WithConn[T]: pinned-connection bridge for COPY/LISTEN/vector (M3, done)
 ├── doc.go                # package documentation
 ├── *_test.go             # offline unit and SQL-snapshot tests
 ├── docs/
@@ -389,24 +394,34 @@ Rationale for the non-obvious rows:
 openGauss-specific types are reachable through the `type:` tag and stay text-valued (§6.2):
 `nvarchar2(n)`, `raw(n)`, `blob`, `clob`, `number`, `int16`, `vector(n)`, `json`, `jsonb`, `uuid`.
 
+An array type is the same passthrough: `gorm:"type:bigint[]"` or `gorm:"type:text[]"` is emitted
+verbatim, and the driver's typed array value (`obdriver.Int64Array`, `StringArray`, …) supplies the bind
+and scan format. Without the tag a named slice type has no column type, because GORM sets no `DataType`
+for a slice kind, so the tag is required.
+
 ### 6.2 Value boundaries
 
-- **`bytea` needs `Bytea`.** The driver sends `[]byte` as *text*; raw binary is rejected or mangled
-  (SQLSTATE `22021` for invalid UTF-8, silent escape-format rewriting for stray backslashes). GORM binds
-  `schema.Bytes` fields as `[]byte`, so this dialect ships one small type:
+- **`bytea` takes `[]byte` directly on driver v0.1.3.** A `[]byte` parameter is written in the `\x` hex
+  form, so `Data []byte` with `gorm:"type:bytea"` stores the exact bytes. On v0.1.2 the same field was
+  sent as text and failed with SQLSTATE `22021` for non-UTF-8 payloads.
+
+  The dialect still ships one small type:
 
   ```go
-  // Bytea is a []byte column value carried in the driver's text parameter format.
-  type Bytea []byte // Value() → `\x` + hex, Scan() accepts hex, escape text and []byte
+  // Bytea is a []byte column value; Value() → `\x` + hex, Scan() accepts hex text and []byte.
+  type Bytea []byte
   ```
 
-  A pool-wide `[]byte`→hex rewrite is rejected: `[]byte` also carries JSON, UUID text and raw SQL
-  fragments, which a blanket rewrite would corrupt. Models declare `Data opengauss.Bytea` and keep
-  `gorm:"type:bytea"`. README documents the rule and the symptom of ignoring it.
+  It is optional, not required: it keeps the nil/empty distinction explicit (a nil `Bytea` is NULL, an
+  empty non-nil one is an empty `bytea`) and stays available to code written against the older driver.
+  There is no pool-wide `[]byte` rewrite, because `[]byte` also carries JSON, UUID text and raw SQL
+  fragments.
 - **Exact decimals stay text.** `numeric`/`decimal`/`money` arrive as text; scanning into `float64` or
   `string` works through `database/sql`, but a value that must stay exact uses `string`, `sql.Scanner`, or
   a decimal type. The README states this instead of promising float fidelity.
-- **JSON, UUID, intervals, arrays, enums, domains** are text; use `string`, `[]byte` (with a `type:jsonb`
+- **Arrays use the driver's typed values.** `Int64Array`, `StringArray` (and the rest) bind and scan an
+  array column; the `type:<elem>[]` tag supplies the DDL (§6.1).
+- **JSON, UUID, intervals, enums, domains** are text; use `string`, `[]byte` (with a `type:jsonb`
   tag and the caveat above), `json.RawMessage`, or a caller scanner. The driver does not name user-defined,
   domain or enum types through `DatabaseTypeName`, and AutoMigrate never creates them.
 - **Vectors** bind and scan as text (`'[1,2,3]'`, verified live on 7.0.0); `vector_types=auto` makes the
@@ -544,7 +559,11 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
   the transaction boundary. `WithConn` refuses that case rather than silently doing it.
 - A COPY statement, cursor or listener belongs to the connection or transaction that created it and must
   not outlive it.
-- This is M3: no GORM statement depends on it.
+- The pool comes from `db.Statement.ConnPool`: a `*sql.Conn` is used as-is and never closed, a `*sql.DB`
+  lends one connection that is returned before `WithConn` returns, a `*sql.Tx` is refused with
+  `errWithConnTx`, and any other `gorm.ConnPool` — a prepared-statement wrapper — is refused with
+  `errWithConnNoPool`.
+- This is M3: no GORM statement depends on it, and it is not a plugin.
 
 ---
 
@@ -554,10 +573,16 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
    `Explain` (numeric placeholders rendered), `DefaultValueOf`, `DataTypeOf` per row of §6.1, `Bytea`
    round trip (hex, escape text, invalid input), SQLSTATE translation, banner parsing, and `Apply`
    behaviour (naming strategy and `NowFunc` untouched when supplied).
+   The catalog mapping behind `ColumnTypes` is driven by scripted rows, and a scripted `database/sql`
+   driver covers the paths that need a real `*sql.DB`: the startup probe issuing exactly one
+   compatibility query, a skipped probe issuing none, a failed probe leaving the caller's pool usable,
+   and `WithConn` borrowing, reusing, refusing a transaction and honouring a cancelled context.
+   The same driver answers the Migrator's catalog queries, so every helper — `HasTable` through
+   `AlterColumn` — runs offline and its generated SQL is asserted.
 2. **SQL and execution snapshots.** DryRun SQL for insert/select/update/delete, batch insert, upsert with
-   `Columns`/`UpdateAll`/`DoNothing`, locking, pagination, and AutoMigrate DDL, compared against the
-   `gorm.io/driver/postgres` baseline where the dialects must agree. A recording `gorm.ConnPool` captures
-   what AutoMigrate and Create would send without a database.
+   `Columns`/`UpdateAll`/`DoNothing`, locking, pagination, array columns, and AutoMigrate DDL, compared
+   against the `gorm.io/driver/postgres` baseline where the dialects must agree. A recording
+   `gorm.ConnPool` captures what AutoMigrate and Create would send without a database.
 3. **Failure paths through `gorm.Open`.** Version-probe failure and connector failure must leave a
    caller-supplied pool and an open transaction usable; GORM closes `db.DB()` on failure, so this is
    tested through the public entry point, not by calling `Initialize` directly.
@@ -613,7 +638,7 @@ Rules:
 | **M0** | Repository skeleton: module, README, CI/CD, lint, gitignore/gitattributes, docs, license | `go build ./...`, `go vet ./...`, `go mod tidy -diff` and `gofmt -l` clean; workflows present and lint-clean; docs reviewed |
 | **M1** | **Fully usable dialect on openGauss 7.x**: Config/entry points, `Initialize`, version probe, quoting, `$n` placeholders, types, `Bytea`, `RETURNING` create, Migrator, error translation | Offline units and snapshots pass; live 7.x CRUD/associations/transactions/savepoints/AutoMigrate/generated keys/upsert/pagination/type round trips pass, with the build and compat mode recorded |
 | **M2** | **Version and compatibility-mode matrix**: 6.x and 5.x targets, A/B/C/PG/D databases, upsert fallback if a target rejects `ON CONFLICT`, AutoMigrate hardening | Each claimed cell backed by a live run; every boundary either works or fails with a documented error |
-| **M3** | Extension bridge (`WithConn`), acceptance runner with a JSON report, `docs/compatibility.md` | Examples compile and run live; matrix published with no unverified `✅` |
+| **M3** | Extension bridge (`WithConn`, done), acceptance runner with a JSON report, `docs/compatibility.md` | Examples compile and run live; matrix published with no unverified `✅` |
 
 ---
 
@@ -621,7 +646,7 @@ Rules:
 
 | # | Risk/question | Mitigation |
 | --- | --- | --- |
-| R1 | `[]byte` parameters arrive as text, so binary `bytea` writes fail or mangle | Ship `Bytea` (§6.2), test NUL and non-UTF-8 payloads, document the symptom; do not rewrite `[]byte` pool-wide |
+| R1 | **Resolved in driver v0.1.3:** a `[]byte` parameter is a `bytea` value in the `\x` hex form, so a plain `[]byte` field works | A live test pins the raw and UTF-8 round trips with no wrapper; `Bytea` stays available for code written against v0.1.2 and for the explicit nil/empty distinction (§6.2) |
 | R2 | `ON CONFLICT` is only documented from 7.0.0 LTS and is rejected in a B-mode database live | B databases get a verified `ON DUPLICATE KEY UPDATE` builder (§5.6) with a fail-closed path for shapes MySQL cannot express; every other mode emits the statement and surfaces the server SQLSTATE (a pre-DML failure); never gate on a banner that is best-effort |
 | R3 | No `LastInsertId` | `RETURNING` only; no `MAX(id)`, no replay, no switch that silently drops keys |
 | R4 | Driver metadata reports internal type names; the migrator would emit a spurious `ALTER` on every second `AutoMigrate` | Alias-normalized column view, primary keys skipped, and an integration test that runs `AutoMigrate` twice (§7) |
@@ -632,7 +657,7 @@ Rules:
 | R9 | Identifier folding and the 63-byte limit | Always quote; install `IdentifierMaxLength: 63` when the caller supplied no naming strategy |
 | R10 | GORM closes `db.DB()` when `Initialize` fails | Attach the pool last, close only owned pools, test caller-pool usability through `gorm.Open` |
 | R11 | `sslmode` defaults to `prefer`; a plaintext-only listener fails to connect | Quick start always passes `sslmode`; README explains the default and the no-downgrade rule |
-| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion` (the surface this dialect touches), and re-run the whole matrix on every upgrade — v0.1.1 → v0.1.2 was re-verified live |
+| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`NewConnectorFromConfig`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion` (the surface this dialect touches), and re-run the whole matrix on every upgrade — v0.1.1 → v0.1.2 was re-verified live; v0.1.3 keeps `go build`, `go vet`, the offline suite and lint green, and its live re-run is tracked as G24 |
 | R13 | A lost `COMMIT` answer has an unknown outcome | Never retried; documented; error translation returns the driver error unchanged |
 | R14 | Users expect dolphin, CE, logical replication or oGRAC support | Named explicitly as non-goals (§1.3); no partial or guessed support |
 | R15 | A B-compatibility database rejects `RETURNING` on **any** upsert (SQLSTATE `0A000`, live for both `ON DUPLICATE KEY UPDATE` and `ON CONFLICT`, which the server rewrites internally) | The B-mode conflict builder drops `RETURNING` (§5.5); the dialect reads back no generated value for an upsert, `RowsAffected` stays correct, and `Save` of rows that carry their key is unaffected. There is no syntax-level workaround; §5.6 records the only two correct application patterns (write-then-read, update-then-insert). Reported upstream, not emulated |
@@ -648,6 +673,6 @@ Rules:
 | D1 | Module path and package name | `github.com/cocosip/gorm-opengauss`, package `opengauss`, matching the driver and the sibling projects |
 | D2 | License | MIT, matching `gorm-oceanbase`; the `LICENSE` file is task G06 |
 | D3 | Minimum Go version | `1.26.0`, the driver's baseline |
-| D4 | Structured driver configuration (`Config.DSNConfig`) | Not offered: the driver exports `ParseDSN` and `Config` (v0.1.2) but still no Config→Connector constructor, so a DSN string is the only input. `ParseDSN` remains available to callers who want to validate a DSN before `gorm.Open` |
+| D4 | Structured driver configuration (`Config.DSNConfig`) | Not added as a dialector field: `NewConnectorFromConfig` (v0.1.3) builds a `Connector` from the driver's `Config`, so a caller who needs structured settings passes `sql.OpenDB(connector)` through `Conn`. The dialector keeps one input shape (`DSN` or `Conn`) instead of mirroring the driver's config surface |
 | D5 | Integration DSN variable names | `OPENGAUSS_DSN` (M1 target), `OPENGAUSS_LEGACY_DSN` (5.x/6.x) and `OPENGAUSS_BCOMPAT_DSN` (B database) from M2 |
 | D6 | Auto-increment DDL | `serial` family in M1, re-decided in G32 only if live evidence forces it |

@@ -23,15 +23,24 @@
 //
 // # Values
 //
-// The driver exchanges text values. Three consequences reach users of this
+// Since driver v0.1.3 a []byte parameter is a bytea value written in the hex
+// form, so a bytea column takes a plain []byte. Bytea stays available for the
+// explicit nil/empty distinction. Four other boundaries reach users of this
 // package:
 //
-//   - A []byte parameter is text, so a bytea column needs the Bytea type.
 //   - numeric, JSON, UUID, interval and array values arrive as text; keep them
 //     in string, []byte or a caller scanner instead of float64.
+//   - An array column pairs one of the driver's typed array values with a type
+//     tag, for example Nums obdriver.Int64Array with `gorm:"type:bigint[]"`.
 //   - The driver has no LastInsertId; generated keys come from RETURNING.
 //   - A uint64 above MaxInt64 is accepted: the driver converts it to decimal
 //     text, and uint64 columns map to numeric(20,0) accordingly.
+//
+// # Driver extensions
+//
+// WithConn hands the statement's *sql.Conn to code that needs one (COPY ... TO
+// STDOUT, DetectVectorTypes, a listener), returns a borrowed connection, and
+// refuses to borrow a second one inside a transaction.
 //
 // Usage:
 //

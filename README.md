@@ -4,10 +4,13 @@ An openGauss dialector for [GORM](https://gorm.io), built on
 [go-opengauss](https://github.com/cocosip/go-opengauss) (the `database/sql` driver for the native openGauss
 wire protocol).
 
-> **Status: M1 implemented and verified live.** The offline suite and a 12-test live acceptance run pass on
-> openGauss 7.0.0 (build 2397a86f) with `datcompatibility = B`, driver v0.1.2 and GORM v1.31.2. The
-> verification matrix in [docs/development.md](docs/development.md) records exactly what has been executed
-> against which target; 6.x/5.x servers and the A/C/PG/D database modes are still M2 work.
+> **Status: M1 implemented.** 68 offline tests pass with no database (92.2% statement coverage), and a
+> 15-test live acceptance run passed on openGauss 7.0.0 (build 2397a86f) with `datcompatibility = B`,
+> driver v0.1.2 and GORM v1.31.2.
+> Two driver-v0.1.3 tests (`[]byte` on `bytea`, array columns) and a stricter `AutoMigrate` idempotence
+> assertion are in the suite and await a live re-run. The verification matrix in
+> [docs/development.md](docs/development.md) records exactly what has been executed against which target;
+> 6.x/5.x servers and the A/C/PG/D database modes are still M2 work.
 
 ## Requirements
 
@@ -15,7 +18,7 @@ wire protocol).
 | --- | --- |
 | Go | module `go 1.26.0` |
 | GORM | `gorm.io/gorm` v1.31.2 |
-| Driver | `github.com/cocosip/go-opengauss` v0.1.2 |
+| Driver | `github.com/cocosip/go-opengauss` v0.1.3 |
 | Server | openGauss 7.x verified; 6.x and 5.x are M2 acceptance targets |
 | CGO | Not required; both the driver and this dialector are pure Go |
 
@@ -23,9 +26,10 @@ wire protocol).
 go get github.com/cocosip/gorm-opengauss
 ```
 
-The module verifies against `sum.golang.org`; v0.1.2 was resolved from an empty module cache with default
-`GOSUMDB` settings. If you need to inspect or pre-validate a DSN before a pool exists, the driver exports
-`opengauss.ParseDSN(dsn) (*Config, error)`.
+The module verifies against `sum.golang.org`. A version published minutes ago can still 404 from a proxy's
+sumdb mirror — goproxy.cn answers `temporarily unavailable` while it backfills — even though the checksum
+line is already in `sum.golang.org`; retrying is the fix. If you need to inspect or pre-validate a DSN
+before a pool exists, the driver exports `opengauss.ParseDSN(dsn) (*Config, error)`.
 
 ## Quick start
 
@@ -139,6 +143,29 @@ The pool is used as-is: it is never closed, never reconfigured, and a failed `go
 `*sql.DB` is probed once for the version and the compatibility mode; any other `gorm.ConnPool` is not probed
 and stays untouched.
 
+### Structured driver configuration
+
+`NewConnectorFromConfig` (driver v0.1.3) builds a connector from the driver's own `Config`, which is how a
+setting that a DSN spells awkwardly — `RuntimeParams`, a certificate pair, `connect_timeout` — is passed:
+
+```go
+cfg, err := obdriver.ParseDSN(dsn)
+if err != nil {
+	return err
+}
+cfg.RuntimeParams = map[string]string{"search_path": "app"}
+
+connector, err := obdriver.NewConnectorFromConfig(*cfg)
+if err != nil {
+	return err
+}
+
+db, err := gorm.Open(opengauss.New(opengauss.Config{Conn: sql.OpenDB(connector)}), &gorm.Config{})
+```
+
+The dialector keeps one input shape (`DSN` or `Conn`) instead of mirroring the driver's config surface; a
+`*sql.DB` built this way is probed like any other.
+
 ## Models and data types
 
 | Go type | Column | Notes |
@@ -155,36 +182,66 @@ and stays untouched.
 | `float32`, `float64` | `double precision` | a declared `precision` tag emits `numeric(p[,s])` instead |
 | `string` with `size:n` | `varchar(n)` | `DefaultStringSize`, else `text` |
 | `time.Time` | `timestamptz(6)` | `precision` tag, then `DefaultDatetimePrecision`, then 6 |
-| `[]byte` | `bytea` | write through `Bytea` (below) |
+| `[]byte` | `bytea` | written in the hex form; no wrapper needed on driver v0.1.3 (below) |
 | custom tag | verbatim | `gorm:"type:nvarchar2(20)"` is passed through |
 
 Two boundaries are worth knowing before they surprise you:
 
 - **`uint64` above `MaxInt64`.** `database/sql`'s default converter would reject such a value, so the
-  driver converts it to decimal text (v0.1.2), which the server parses as `numeric`. Nothing is truncated
+  driver converts it to decimal text (since v0.1.2), which the server parses as `numeric`. Nothing is truncated
   and the dialector does not rewrite parameters; the `18446744073709551615` boundary is covered by the live
   suite.
-- **`numeric`, JSON, UUID, interval and array values arrive as text.** Scan them into `string`,
-  `json.RawMessage` or a caller scanner. A `float64` scan works but loses exactness.
+- **`numeric`, JSON, UUID and interval values arrive as text.** Scan them into `string`, `json.RawMessage`
+  or a caller scanner. A `float64` scan works but loses exactness. Arrays have their own typed values
+  ([below](#arrays)).
 
-## `bytea` needs `Bytea`
+## `bytea`
 
-The driver sends a `[]byte` parameter as text, so raw binary either fails (`SQLSTATE 22021` for invalid
-UTF-8) or is mangled. Use the shipped value type:
+Since driver **v0.1.3** a `[]byte` parameter is a bytea value written in the `\x` hex form, so a plain
+`[]byte` field works:
 
 ```go
 type Document struct {
+	ID      uint64 `gorm:"primaryKey"`
+	Content []byte `gorm:"type:bytea"`
+}
+
+doc := Document{Content: []byte{0x00, 0xff, 0x41}}
+db.Create(&doc) // stored as the exact bytes
+```
+
+On driver v0.1.2 the same field was sent as text and failed with `SQLSTATE 22021` as soon as the payload was
+not valid UTF-8, which is why the package still ships an explicit value type:
+
+```go
+type LegacyDocument struct {
 	ID      uint64
 	Content opengauss.Bytea `gorm:"type:bytea"`
 }
-
-doc := Document{Content: opengauss.Bytea{0x00, 0xff, 0x41}}
-db.Create(&doc)
 ```
 
-`Bytea.Value()` writes the `\x`-hex text form, and `Bytea.Scan` accepts that form, `[]byte`, and other text.
-A `nil` slice is `NULL`; an empty non-nil slice is an empty `bytea`. JSON, UUID text and raw SQL fragments
-must not be wrapped: a blanket `[]byte` rewrite would corrupt them.
+`Bytea` is optional. It keeps the nil/empty distinction explicit — a `nil` slice is `NULL`, an empty
+non-nil slice is an empty `bytea` — and `Bytea.Value()` writes the `\x`-hex text form while `Bytea.Scan`
+accepts that form, `[]byte`, and other text. Do not wrap JSON, UUID text or raw SQL fragments: those are
+`[]byte` values for other purposes.
+
+## Arrays
+
+An array column is a tagged field plus one of the driver's typed array values (`obdriver` below is the
+`github.com/cocosip/go-opengauss` import): `BoolArray`, `Int64Array`, `Float64Array`, `StringArray`,
+`ByteaArray`, or `Array(&slice)` for anything else. The tag is required, because GORM assigns no column type
+to a slice field on its own:
+
+```go
+type Row struct {
+	ID    uint64               `gorm:"primaryKey"`
+	Nums  obdriver.Int64Array  `gorm:"type:bigint[]"`
+	Names obdriver.StringArray `gorm:"type:text[]"`
+}
+```
+
+Encoding writes the braces form (`{1,2,3}`); scanning accepts one dimension. `AutoMigrate` writes the tag
+verbatim and leaves an existing array column alone on a second run.
 
 ## Vector columns
 
@@ -208,6 +265,7 @@ Use one of these instead — all verified on openGauss 7.0.0:
 
 In an A, C, PG or D database `<=>` is not shadowed, but the expressions above work there too, so they are
 the portable choice. See design.md §6.2.
+
 ## Placeholders and the `?` operator
 
 The dialector emits `$n` placeholders. Never write a literal `?` that is meant as a PostgreSQL/JSONB
@@ -325,6 +383,23 @@ err := db.Transaction(func(tx *gorm.DB) error {
 	return tx.RollbackTo("after_order").Error
 })
 ```
+
+## Driver extensions: COPY, vector diagnostics
+
+GORM cannot express the driver's COPY/LISTEN/vector helpers, so the dialector hands out the pinned connection
+instead of wrapping them:
+
+```go
+vectorTypes, err := opengauss.WithConn(db, func(ctx context.Context, conn *sql.Conn) (obdriver.VectorTypes, error) {
+	return obdriver.DetectVectorTypes(ctx, conn)
+})
+```
+
+- a plain pool lends one connection, returned before `WithConn` returns;
+- a connection you already pinned (`*sql.Conn`) is reused and left open;
+- inside a transaction the statement owns the `*sql.Tx`, so `WithConn` refuses to borrow a second connection
+  that would escape it — pass the `*sql.Tx` to the driver helper yourself. `CopyIn` takes a `*sql.Tx`, so a
+  bulk load belongs in `db.Transaction`.
 
 ## Testing
 
