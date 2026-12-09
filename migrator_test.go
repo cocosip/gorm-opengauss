@@ -67,6 +67,25 @@ func TestColumnTypeViewHidesUndeclaredPrecision(t *testing.T) {
 	}
 }
 
+func TestNeedsCommentSyncComparesTheLiveComment(t *testing.T) {
+	field := requireSchema(t, &user{}).LookUpField("Note")
+
+	unchanged := migrator.ColumnType{CommentValue: sql.NullString{String: "user note", Valid: true}}
+	if needsCommentSync(unchanged, field) {
+		t.Fatal("an unchanged comment would be rewritten on every AutoMigrate")
+	}
+
+	changed := migrator.ColumnType{CommentValue: sql.NullString{String: "stale", Valid: true}}
+	if !needsCommentSync(changed, field) {
+		t.Fatal("a different live comment was not detected")
+	}
+
+	missing := migrator.ColumnType{}
+	if !needsCommentSync(missing, field) {
+		t.Fatal("a column without a comment was not detected")
+	}
+}
+
 func TestNormalizeTypeName(t *testing.T) {
 	cases := []struct {
 		in   string

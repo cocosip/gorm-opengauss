@@ -225,59 +225,79 @@ func (m Migrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
 		}
 		defer func() { _ = rows.Close() }()
 
-		for rows.Next() {
-			var (
-				name       string
-				nullable   bool
-				dataType   string
-				length     sql.NullInt64
-				precision  sql.NullInt64
-				scale      sql.NullInt64
-				datetime   sql.NullInt64
-				defaultVal sql.NullString
-				comment    sql.NullString
-				identity   string
-			)
-			if err := rows.Scan(&name, &nullable, &dataType, &length, &precision, &scale,
-				&datetime, &defaultVal, &comment, &identity); err != nil {
-				return err
-			}
-
-			column := migrator.ColumnType{
-				NameValue:         sql.NullString{String: name, Valid: true},
-				DataTypeValue:     sql.NullString{String: dataType, Valid: true},
-				ColumnTypeValue:   sql.NullString{String: dataType, Valid: true},
-				NullableValue:     sql.NullBool{Bool: nullable, Valid: true},
-				PrimaryKeyValue:   sql.NullBool{Bool: contains(primaryKeys, name), Valid: true},
-				UniqueValue:       sql.NullBool{Bool: contains(uniques, name), Valid: true},
-				LengthValue:       length,
-				DefaultValueValue: sql.NullString{String: defaultVal.String, Valid: defaultVal.String != ""},
-				CommentValue:      sql.NullString{String: comment.String, Valid: comment.String != ""},
-			}
-			// A serial default is a sequence reference, not a column default:
-			// keeping it would make every AutoMigrate diff see a missing default.
-			if strings.HasPrefix(strings.ToLower(defaultVal.String), "nextval(") {
-				column.AutoIncrementValue = sql.NullBool{Bool: true, Valid: true}
-				column.DefaultValueValue = sql.NullString{}
-			}
-			if identity != "" && !strings.EqualFold(identity, "NO") {
-				column.AutoIncrementValue = sql.NullBool{Bool: true, Valid: true}
-			}
-			// DecimalSize is the only slot the generic diff reads for precision,
-			// so it carries the numeric precision or the fractional time
-			// precision. Every other type reports it as unknown.
-			switch {
-			case isNumericTypeName(dataType):
-				column.DecimalSizeValue = precision
-				column.ScaleValue = scale
-			case isTimeTypeName(dataType):
-				column.DecimalSizeValue = datetime
-			}
-			columns = append(columns, column)
-		}
-		return rows.Err()
+		columns, err = mapColumnTypes(rows, primaryKeys, uniques)
+		return err
 	})
 	return columns, err
+}
+
+// rowsSource is the part of *sql.Rows the catalog mapping reads. Taking the
+// interface lets a test drive the mapping with scripted rows instead of a
+// server.
+type rowsSource interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+}
+
+// mapColumnTypes turns catalog rows into the column metadata the generic
+// migrator compares.
+func mapColumnTypes(rows rowsSource, primaryKeys, uniques []string) ([]gorm.ColumnType, error) {
+	columns := make([]gorm.ColumnType, 0)
+	for rows.Next() {
+		var (
+			name       string
+			nullable   bool
+			dataType   string
+			length     sql.NullInt64
+			precision  sql.NullInt64
+			scale      sql.NullInt64
+			datetime   sql.NullInt64
+			defaultVal sql.NullString
+			comment    sql.NullString
+			identity   string
+		)
+		if err := rows.Scan(&name, &nullable, &dataType, &length, &precision, &scale,
+			&datetime, &defaultVal, &comment, &identity); err != nil {
+			return nil, err
+		}
+
+		column := migrator.ColumnType{
+			NameValue:         sql.NullString{String: name, Valid: true},
+			DataTypeValue:     sql.NullString{String: dataType, Valid: true},
+			ColumnTypeValue:   sql.NullString{String: dataType, Valid: true},
+			NullableValue:     sql.NullBool{Bool: nullable, Valid: true},
+			PrimaryKeyValue:   sql.NullBool{Bool: contains(primaryKeys, name), Valid: true},
+			UniqueValue:       sql.NullBool{Bool: contains(uniques, name), Valid: true},
+			LengthValue:       length,
+			DefaultValueValue: sql.NullString{String: defaultVal.String, Valid: defaultVal.String != ""},
+			CommentValue:      sql.NullString{String: comment.String, Valid: comment.String != ""},
+		}
+		// A serial default is a sequence reference, not a column default:
+		// keeping it would make every AutoMigrate diff see a missing default.
+		if strings.HasPrefix(strings.ToLower(defaultVal.String), "nextval(") {
+			column.AutoIncrementValue = sql.NullBool{Bool: true, Valid: true}
+			column.DefaultValueValue = sql.NullString{}
+		}
+		if identity != "" && !strings.EqualFold(identity, "NO") {
+			column.AutoIncrementValue = sql.NullBool{Bool: true, Valid: true}
+		}
+		// DecimalSize is the only slot the generic diff reads for precision,
+		// so it carries the numeric precision or the fractional time
+		// precision. Every other type reports it as unknown.
+		switch {
+		case isNumericTypeName(dataType):
+			column.DecimalSizeValue = precision
+			column.ScaleValue = scale
+		case isTimeTypeName(dataType):
+			column.DecimalSizeValue = datetime
+		}
+		columns = append(columns, column)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return columns, nil
 }
 
 // constraintColumns returns the primary-key column names and the column names
@@ -289,7 +309,12 @@ func (m Migrator) constraintColumns(table string) (primaryKeys, uniques []string
 		return nil, nil, err
 	}
 	defer func() { _ = rows.Close() }()
+	return parseConstraintColumns(rows)
+}
 
+// parseConstraintColumns groups the constraint rows into primary-key columns and
+// single-column unique columns.
+func parseConstraintColumns(rows rowsSource) (primaryKeys, uniques []string, err error) {
 	type constraintState struct {
 		kind    string
 		columns []string
@@ -434,7 +459,18 @@ func (m Migrator) MigrateColumn(value interface{}, field *schema.Field, columnTy
 			return err
 		}
 	}
-	return m.commentColumns(value, field.DBName)
+	// A repeated AutoMigrate must not re-issue the same COMMENT statement.
+	if needsCommentSync(columnType, field) {
+		return m.commentColumns(value, field.DBName)
+	}
+	return nil
+}
+
+// needsCommentSync reports whether the live column comment differs from the
+// model, so an unchanged comment is left alone.
+func needsCommentSync(columnType gorm.ColumnType, field *schema.Field) bool {
+	live, ok := columnType.Comment()
+	return !ok || live != field.Comment
 }
 
 // columnTypeView narrows what the generic diff sees: the live type name in this
