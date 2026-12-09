@@ -4,7 +4,7 @@ An openGauss dialector for [GORM](https://gorm.io), built on
 [go-opengauss](https://github.com/cocosip/go-opengauss) (the `database/sql` driver for the native openGauss
 wire protocol).
 
-> **Status: M1 implemented.** 68 offline tests pass with no database (92.2% statement coverage), and a
+> **Status: M1 implemented.** 78 offline tests pass with no database (95.2% statement coverage), and a
 > 15-test live acceptance run passed on openGauss 7.0.0 (build 2397a86f) with `datcompatibility = B`,
 > driver v0.1.2 and GORM v1.31.2.
 > Two driver-v0.1.3 tests (`[]byte` on `bytea`, array columns) and a stricter `AutoMigrate` idempotence
