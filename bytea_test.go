@@ -38,6 +38,8 @@ func TestByteaScan(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "nil", src: nil, want: nil},
+		{name: "typed nil bytes", src: []byte(nil), want: nil},
+		{name: "empty bytes", src: []byte{}, want: Bytea{}},
 		{name: "decoded bytes", src: []byte{0x00, 0xff}, want: Bytea{0x00, 0xff}},
 		{name: "hex text", src: `\x00ff41`, want: Bytea{0x00, 0xff, 0x41}},
 		{name: "upper hex marker", src: `\X41`, want: Bytea{'A'}},
@@ -61,6 +63,9 @@ func TestByteaScan(t *testing.T) {
 			}
 			if !bytes.Equal(value, testCase.want) {
 				t.Fatalf("Scan(%#v) = % x, want % x", testCase.src, value, testCase.want)
+			}
+			if testCase.name == "empty bytes" && value == nil {
+				t.Fatal("Scan([]byte{}) collapsed an empty bytea into NULL")
 			}
 		})
 	}

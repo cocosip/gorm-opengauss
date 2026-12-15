@@ -21,8 +21,11 @@ func TestQuoteTo(t *testing.T) {
 		{in: "", want: ""},
 		{in: "*", want: "*"},
 		{in: `"already"`, want: `"already"`},
-		{in: "`backtick`", want: "`backtick`"},
-		{in: "[bracket]", want: "[bracket]"},
+		{in: `"a.b"`, want: `"a.b"`},
+		{in: `schema."a.b"`, want: `"schema"."a.b"`},
+		{in: `"a""b"`, want: `"a""b"`},
+		{in: "`backtick`", want: "\"`backtick`\""},
+		{in: "[bracket]", want: `"[bracket]"`},
 	}
 
 	dialector := &Dialector{Config: &Config{}}
@@ -45,8 +48,10 @@ func TestQuoteToUsesBackticksInCompatibilityModeB(t *testing.T) {
 		{in: "weird`name", want: "`weird``name`"},
 		{in: "", want: ""},
 		{in: "*", want: "*"},
-		{in: `"already"`, want: `"already"`},
+		{in: `"already"`, want: "`\"already\"`"},
 		{in: "`already`", want: "`already`"},
+		{in: "`a.b`", want: "`a.b`"},
+		{in: "schema.`a.b`", want: "`schema`.`a.b`"},
 	}
 
 	dialector := &Dialector{Config: &Config{compat: compatMySQL}}
@@ -427,5 +432,54 @@ func TestUpsertDoNothingFallsBackToTheFirstColumn(t *testing.T) {
 	}
 	if sql := result.Statement.SQL.String(); !strings.Contains(sql, "ON DUPLICATE KEY UPDATE `name`=`name`") {
 		t.Fatalf("the no-op column fell back wrongly: %s", sql)
+	}
+}
+
+func TestUpsertFailsClosedForExcludedInsideExpressions(t *testing.T) {
+	for _, mode := range []string{compatMySQL, compatC, compatD} {
+		t.Run(mode, func(t *testing.T) {
+			db, _, _ := openStubDB(t, mode, "7.0.0")
+			values := map[string]any{
+				"raw expression":       gorm.Expr("excluded.name || 'x'"),
+				"quoted expression":    gorm.Expr(`"excluded"."name" || 'x'`),
+				"expression parameter": gorm.Expr("? || 'x'", clause.Column{Table: "excluded", Name: "name"}),
+			}
+			for name, value := range values {
+				tx := dryRun(db).Clauses(clause.OnConflict{
+					DoUpdates: clause.Assignments(map[string]any{"name": value}),
+				}).Create(&item{Name: "a"})
+				if !errors.Is(tx.Error, errUpsertExcludedReference) {
+					t.Fatalf("%s error = %v, want errUpsertExcludedReference", name, tx.Error)
+				}
+			}
+
+			tx := dryRun(db).Clauses(clause.OnConflict{
+				DoUpdates: clause.Assignments(map[string]any{"name": gorm.Expr("UPPER(?)", "x")}),
+			}).Create(&item{Name: "a"})
+			if tx.Error != nil {
+				t.Fatalf("an expression without excluded was rejected: %v", tx.Error)
+			}
+		})
+	}
+}
+
+func TestContainsExcludedReference(t *testing.T) {
+	cases := []struct {
+		value interface{}
+		want  bool
+	}{
+		{value: clause.Column{Table: "excluded", Name: "id"}, want: true},
+		{value: &clause.Column{Table: "EXCLUDED", Name: "id"}, want: true},
+		{value: &clause.Column{Name: "id"}, want: false},
+		{value: clause.Column{Name: "id"}, want: false},
+		{value: clause.Expr{SQL: "? + 1", Vars: []interface{}{clause.Column{Table: "excluded", Name: "id"}}}, want: true},
+		{value: clause.Expr{SQL: "upper(name)"}, want: false},
+		{value: (*clause.Expr)(nil), want: false},
+		{value: 42, want: false},
+	}
+	for _, testCase := range cases {
+		if got := containsExcludedReference(testCase.value); got != testCase.want {
+			t.Fatalf("containsExcludedReference(%#v) = %v, want %v", testCase.value, got, testCase.want)
+		}
 	}
 }

@@ -14,10 +14,12 @@ import (
 // QuoteTo implements gorm.Dialector. Every dotted segment is quoted and
 // embedded quotes are doubled. A B-compatibility database reads a double-quoted
 // token as a string literal, so that mode uses backticks; every other mode uses
-// double quotes. A segment that is already quoted in a form the driver accepts
-// is preserved, so caller-written SQL is not quoted twice. Identifiers are never
-// upper-cased: GORM's naming strategy produces lower-case snake_case, and
-// quoting makes the name exact.
+// double quotes. A segment already quoted with the active quote character is
+// preserved, so caller-written SQL is not quoted twice; other quote characters
+// are ordinary identifier characters. A dot inside a quoted segment is part of
+// that identifier, not a separator. Identifiers are never upper-cased: GORM's
+// naming strategy produces lower-case snake_case, and quoting makes the name
+// exact.
 func (d *Dialector) QuoteTo(writer clause.Writer, str string) {
 	if str == "" {
 		return
@@ -26,7 +28,7 @@ func (d *Dialector) QuoteTo(writer clause.Writer, str string) {
 	if d.Config != nil && d.Config.compat == compatMySQL {
 		quote = '`'
 	}
-	for i, part := range strings.Split(str, ".") {
+	for i, part := range splitIdentifier(str, quote) {
 		if i > 0 {
 			_ = writer.WriteByte('.')
 		}
@@ -34,8 +36,34 @@ func (d *Dialector) QuoteTo(writer clause.Writer, str string) {
 	}
 }
 
+// splitIdentifier splits a dotted name on dots outside the active quote
+// character. A doubled quote inside a quoted segment does not close it.
+func splitIdentifier(str string, quote byte) []string {
+	parts := make([]string, 0, 2)
+	start := 0
+	inQuotes := false
+	for i := 0; i < len(str); i++ {
+		switch {
+		case str[i] == quote:
+			if inQuotes && i+1 < len(str) && str[i+1] == quote {
+				i++
+				continue
+			}
+			inQuotes = !inQuotes
+		case str[i] == '.' && !inQuotes:
+			parts = append(parts, str[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, str[start:])
+}
+
 func writeIdentifier(writer clause.Writer, part string, quote byte) {
-	if part == "" || part == "*" || isQuotedIdentifier(part) {
+	if part == "" || part == "*" {
+		_, _ = writer.WriteString(part)
+		return
+	}
+	if len(part) >= 2 && part[0] == quote && part[len(part)-1] == quote {
 		_, _ = writer.WriteString(part)
 		return
 	}
@@ -43,22 +71,6 @@ func writeIdentifier(writer clause.Writer, part string, quote byte) {
 	_ = writer.WriteByte(quote)
 	_, _ = writer.WriteString(strings.ReplaceAll(part, quoted, quoted+quoted))
 	_ = writer.WriteByte(quote)
-}
-
-// isQuotedIdentifier reports whether the segment is already quoted.
-func isQuotedIdentifier(s string) bool {
-	if len(s) < 2 {
-		return false
-	}
-	switch {
-	case s[0] == '"' && s[len(s)-1] == '"':
-		return true
-	case s[0] == '`' && s[len(s)-1] == '`':
-		return true
-	case s[0] == '[' && s[len(s)-1] == ']':
-		return true
-	}
-	return false
 }
 
 // BindVarTo implements gorm.Dialector. The driver sends statement text to the

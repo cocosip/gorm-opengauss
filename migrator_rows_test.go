@@ -125,8 +125,11 @@ func TestColumnTypesRestoresCatalogMetadata(t *testing.T) {
 	if comment, ok := name.Comment(); !ok || comment != "display name" {
 		t.Fatalf("name Comment = %q/%v", comment, ok)
 	}
-	if got := name.DatabaseTypeName(); got != "character varying(50)" {
-		t.Fatalf("name DatabaseTypeName = %q", got)
+	if got := name.DatabaseTypeName(); got != "varchar" {
+		t.Fatalf("name DatabaseTypeName = %q, want base name varchar", got)
+	}
+	if got, ok := name.ColumnType(); !ok || got != "character varying(50)" {
+		t.Fatalf("name ColumnType = (%q, %v), want the full format_type spelling", got, ok)
 	}
 
 	precision, scale, ok := byName["score"].DecimalSize()

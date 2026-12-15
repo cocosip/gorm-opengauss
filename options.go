@@ -55,7 +55,29 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
 		ctx = context.Background()
 	}
 
-	switch pool := db.Statement.ConnPool.(type) {
+	// GORM wraps the statement pool when PrepareStmt is enabled. Unwrap those
+	// wrappers so a prepared-statement session borrows from the real pool; a
+	// prepared transaction still must not borrow a second connection.
+	pool := db.Statement.ConnPool
+	for {
+		switch wrapped := pool.(type) {
+		case *gorm.PreparedStmtDB:
+			if wrapped == nil {
+				return zero, errWithConnNoPool
+			}
+			pool = wrapped.ConnPool
+		case *gorm.PreparedStmtTX:
+			return zero, errWithConnTx
+		default:
+			goto resolved
+		}
+		if pool == nil {
+			return zero, errWithConnNoPool
+		}
+	}
+
+resolved:
+	switch pool := pool.(type) {
 	case *sql.Conn:
 		// Already inside a session the caller pinned: use it, do not close it.
 		return fn(ctx, pool)

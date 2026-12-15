@@ -39,7 +39,14 @@ func (b *Bytea) Scan(src interface{}) error {
 		*b = nil
 		return nil
 	case []byte:
-		*b = append(Bytea(nil), value...)
+		if value == nil {
+			*b = nil
+			return nil
+		}
+		// Keep an empty, non-nil value non-nil: SQL NULL and an empty bytea
+		// must stay distinguishable.
+		*b = make(Bytea, len(value))
+		copy(*b, value)
 		return nil
 	case string:
 		decoded, err := decodeByteaText(value)

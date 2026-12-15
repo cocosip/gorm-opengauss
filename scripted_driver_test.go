@@ -17,6 +17,7 @@ import (
 type scriptedDriver struct {
 	mu       sync.Mutex
 	queries  []string
+	args     [][]driver.NamedValue
 	answer   func(query string) (columns []string, rows [][]driver.Value, err error)
 	queryErr error
 	execErr  error
@@ -64,16 +65,24 @@ func openScriptedDB(
 	return sqlDB, target
 }
 
-func (d *scriptedDriver) record(query string) {
+func (d *scriptedDriver) record(query string, args []driver.NamedValue) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.queries = append(d.queries, query)
+	d.args = append(d.args, append([]driver.NamedValue(nil), args...))
 }
 
 func (d *scriptedDriver) statements() []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return append([]string(nil), d.queries...)
+}
+
+// statementArgs returns the bound arguments recorded with each statement.
+func (d *scriptedDriver) statementArgs() [][]driver.NamedValue {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([][]driver.NamedValue(nil), d.args...)
 }
 
 type scriptedConn struct{ target *scriptedDriver }
@@ -88,8 +97,8 @@ func (c *scriptedConn) Begin() (driver.Tx, error) { return scriptedTx{}, nil }
 
 func (c *scriptedConn) Ping(context.Context) error { return nil }
 
-func (c *scriptedConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
-	c.target.record(query)
+func (c *scriptedConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.target.record(query, args)
 	if c.target.queryErr != nil {
 		return nil, c.target.queryErr
 	}
@@ -100,8 +109,8 @@ func (c *scriptedConn) QueryContext(_ context.Context, query string, _ []driver.
 	return &scriptedResultRows{columns: columns, rows: rows}, nil
 }
 
-func (c *scriptedConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
-	c.target.record(query)
+func (c *scriptedConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.target.record(query, args)
 	if c.target.execErr != nil {
 		return nil, c.target.execErr
 	}

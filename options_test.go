@@ -80,7 +80,10 @@ func TestInitializeUsesAConfiguredCompatibilityMode(t *testing.T) {
 		ServerVersion:     "7.0.0",
 		CompatibilityMode: "b",
 	}).(*Dialector)
-	if _, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Discard}); err != nil {
+	if _, err := gorm.Open(dialector, &gorm.Config{
+		Logger:               logger.Discard,
+		DisableAutomaticPing: true,
+	}); err != nil {
 		t.Fatalf("gorm.Open: %v", err)
 	}
 	if got := dialector.CompatibilityMode(); got != compatMySQL {
@@ -88,6 +91,39 @@ func TestInitializeUsesAConfiguredCompatibilityMode(t *testing.T) {
 	}
 	if statements := target.statements(); len(statements) != 0 {
 		t.Fatalf("a configured mode still queried the catalog: %v", statements)
+	}
+	if stats := sqlDB.Stats(); stats.OpenConnections != 0 {
+		t.Fatalf("configured version and mode still borrowed a connection: %d open", stats.OpenConnections)
+	}
+}
+
+func TestCallerSuppliedConflictBuilderIsPreserved(t *testing.T) {
+	called := false
+	db, err := gorm.Open(New(Config{
+		Conn:                      &stubPool{},
+		CompatibilityMode:         compatMySQL,
+		SkipInitializeWithVersion: true,
+	}), &gorm.Config{
+		Logger: logger.Discard,
+		ClauseBuilders: map[string]clause.ClauseBuilder{
+			"ON CONFLICT": func(_ clause.Clause, builder clause.Builder) {
+				called = true
+				_, _ = builder.WriteString(`ON CONFLICT ("id") DO NOTHING`)
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	tx := dryRun(db).Clauses(clause.OnConflict{DoNothing: true}).Create(&item{ID: 1})
+	if tx.Error != nil {
+		t.Fatalf("Create: %v", tx.Error)
+	}
+	if !called {
+		t.Fatal("the caller-supplied ON CONFLICT builder was overwritten")
+	}
+	if sql := tx.Statement.SQL.String(); strings.Contains(sql, "ON DUPLICATE KEY UPDATE") {
+		t.Fatalf("the dialect rewrite replaced the caller builder: %s", sql)
 	}
 }
 
@@ -262,6 +298,61 @@ func TestWithConnHonorsACancelledContext(t *testing.T) {
 	}
 	if called {
 		t.Fatal("WithConn ran the callback with a cancelled context")
+	}
+}
+
+// WithConn must see through the wrapper GORM installs when PrepareStmt is
+// enabled; otherwise every prepared session looks like an unknown pool.
+func TestWithConnUnwrapsPreparedStatementPool(t *testing.T) {
+	sqlDB, _ := openScriptedDB(t, func(string) ([]string, [][]driver.Value, error) {
+		return []string{"n"}, [][]driver.Value{{int64(41)}}, nil
+	})
+	sqlDB.SetMaxOpenConns(1)
+	db, err := gorm.Open(New(Config{Conn: sqlDB, SkipInitializeWithVersion: true}),
+		&gorm.Config{Logger: logger.Discard, PrepareStmt: true})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if _, ok := db.Statement.ConnPool.(*gorm.PreparedStmtDB); !ok {
+		t.Fatalf("ConnPool is %T, want *gorm.PreparedStmtDB", db.Statement.ConnPool)
+	}
+
+	value, err := WithConn(db, func(ctx context.Context, conn *sql.Conn) (int64, error) {
+		var n int64
+		err := conn.QueryRowContext(ctx, `SELECT 41`).Scan(&n)
+		return n, err
+	})
+	if err != nil {
+		t.Fatalf("WithConn: %v", err)
+	}
+	if value != 41 {
+		t.Fatalf("WithConn value = %d, want 41", value)
+	}
+	if stats := sqlDB.Stats(); stats.InUse != 0 {
+		t.Fatalf("the borrowed connection was not returned: in use %d", stats.InUse)
+	}
+}
+
+// A transaction wrapped by PrepareStmt is still a transaction: WithConn must
+// refuse rather than borrow a second connection outside it.
+func TestWithConnRejectsPreparedTransaction(t *testing.T) {
+	sqlDB, _ := openScriptedDB(t, func(string) ([]string, [][]driver.Value, error) {
+		return nil, nil, errors.New("no query expected")
+	})
+	db, err := gorm.Open(New(Config{Conn: sqlDB, SkipInitializeWithVersion: true}),
+		&gorm.Config{Logger: logger.Discard, PrepareStmt: true})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+
+	err = db.Transaction(func(tx *gorm.DB) error {
+		_, err := WithConn(tx, func(context.Context, *sql.Conn) (int, error) {
+			return 0, nil
+		})
+		return err
+	})
+	if !errors.Is(err, errWithConnTx) {
+		t.Fatalf("WithConn error in a prepared transaction = %v, want errWithConnTx", err)
 	}
 }
 

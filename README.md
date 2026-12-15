@@ -4,8 +4,8 @@ An openGauss dialector for [GORM](https://gorm.io), built on
 [go-opengauss](https://github.com/cocosip/go-opengauss) (the `database/sql` driver for the native openGauss
 wire protocol).
 
-> **Status: M1 implemented on the driver v0.2.0 baseline.** 88 offline tests pass with no database
-> (95.0% root-package statement coverage). The 29-test live suite passed on openGauss 7.0.0 (build 2397a86f) with
+> **Status: M1 implemented and M3 complete on the driver v0.2.0 baseline.** 105 offline tests pass with no database
+> (94.8% root-package statement coverage). The 29-test live suite passed on openGauss 7.0.0 (build 2397a86f) with
 > driver v0.2.0 and GORM v1.31.2, run as `SYSADMIN` (`ogadmin`), in PG (`appdb`), A (`appdb_a`), B
 > (`appdb_b`), C (`appdb_c`) and D (`appdb_d`): 27 pass / 2 skip in PG, A, C and D, 28 pass / 1 skip in
 > B. The skips are the B-only boundary case on non-B modes and the listener case while the server's
@@ -133,8 +133,9 @@ Every identifier is quoted, so `UserProfile` styled names, reserved words and mi
 PG, A, C and D modes use double quotes; a B-compatibility database uses backticks, because it reads a
 double-quoted token as a string literal. GORM's naming strategy turns `UserProfile` into the table
 `user_profiles` and the column `user_profile`; because the identifier is quoted, the generated name is
-used exactly as written. Input that is already quoted (`"x"`, `` `x` ``, `[x]`) is passed through rather
-than quoted twice.
+used exactly as written. A segment already quoted with the mode's own quote character (double quotes in
+PG/A/C/D, backticks in B) is preserved rather than quoted twice; other quote characters are treated as
+ordinary characters and escaped. A dot inside a quoted segment stays part of that identifier.
 
 openGauss truncates identifiers at `NAMEDATALEN-1` = 63 bytes. When no naming strategy is supplied, the
 dialector installs `schema.NamingStrategy{IdentifierMaxLength: 63}`, so long names are truncated in Go —
@@ -153,9 +154,12 @@ sqlDB, err := sql.OpenDB(connector) // or sql.Open(...) with another driver wrap
 db, err := gorm.Open(opengauss.New(opengauss.Config{Conn: sqlDB}), &gorm.Config{})
 ```
 
-The pool is used as-is: it is never closed, never reconfigured, and a failed `gorm.Open` leaves it usable. An
-`*sql.DB` is probed once for the version and the compatibility mode; any other `gorm.ConnPool` is not probed
-and stays untouched.
+The dialector uses the pool as-is: it never closes, wraps or reconfigures it, and a failed dialector
+initialization leaves it usable. GORM itself closes the pool returned by `db.DB()` when its automatic ping
+fails, even for a pool supplied through `Conn`; pass `DisableAutomaticPing: true` when the caller owns a
+shared pool and handles connectivity itself. An `*sql.DB` is probed once for the version and the
+compatibility mode; any other `gorm.ConnPool` is not probed and stays untouched. When both `ServerVersion`
+and `CompatibilityMode` are configured, no connection is borrowed for initialization.
 
 ### Structured driver configuration
 
@@ -347,6 +351,7 @@ In a B, C or D database the dialector rewrites that clause into `ON DUPLICATE KE
 | `DoNothing` | ``ON DUPLICATE KEY UPDATE `id`=`id` `` |
 | `Columns` | accepted and ignored: the MySQL form has no conflict target |
 | `Where`, `TargetWhere`, `OnConstraint` | **rejected** with `errUpsertUnsupported`, never half-rewritten |
+| `DoUpdates` expression referencing `excluded` | **rejected** with `errUpsertExcludedReference`; a plain `excluded.<column>` (and `clause.AssignmentColumns`) becomes `VALUES(<column>)`, while expressions pass through only when they do not reference `excluded` |
 
 The `DoNothing` example shows B's form. C and D reject assigning a key column, so there the dialector
 self-assigns the first non-key column and fails closed when the model has none.
@@ -384,9 +389,14 @@ reports incompletely:
   available;
 - `HasTable`, `GetTables`, `HasColumn`, `HasConstraint`, `HasIndex` (`pg_indexes`), `GetIndexes`
   (`pg_index`), `DropIndex`, `RenameIndex` and `TableType` use openGauss catalogs;
+- a model whose `TableName()` returns `schema.table` is looked up, altered, indexed and commented in that
+  explicit schema; unqualified tables continue to resolve through the current schema;
 - column comments are emitted as `COMMENT ON COLUMN` because there is no inline comment syntax;
 - a repeated `AutoMigrate` emits no `ALTER`: the diff normalizes `format_type` spellings, compares precision
-  only when the model declares one, and skips primary keys.
+  only when the model declares one, treats type-tag aliases such as `int4`/`integer` and `decimal`/`numeric`
+  as equal, compares explicit length/precision/scale changes, and skips primary keys. `default:(-)` keeps
+  GORM's no-managed-default meaning, and `-:migration` fields emit no column comment. A `DryRun`
+  `AutoMigrate` still reads the catalog so it can log the `ALTER` it would run.
 
 Known catalog quirk: openGauss records **every boolean literal column default as the text `false`**
 (`DEFAULT true` and `DEFAULT 'true'` included), while applying the correct value on insert. The migrator
@@ -436,11 +446,12 @@ vectorTypes, err := opengauss.WithConn(db, func(ctx context.Context, conn *sql.C
 })
 ```
 
-- a plain pool lends one connection, returned before `WithConn` returns;
+- a plain pool lends one connection, returned before `WithConn` returns; GORM's `PrepareStmt` wrapper is
+  unwrapped to the underlying pool;
 - a connection you already pinned (`*sql.Conn`) is reused and left open;
 - inside a transaction the statement owns the `*sql.Tx`, so `WithConn` refuses to borrow a second connection
   that would escape it — pass the `*sql.Tx` to the driver helper yourself. `CopyIn` takes a `*sql.Tx`, so a
-  bulk load belongs in `db.Transaction`.
+  bulk load belongs in `db.Transaction`; a prepared transaction is refused the same way.
 
 The same bridge reaches the driver v0.2.0 per-session diagnostics:
 

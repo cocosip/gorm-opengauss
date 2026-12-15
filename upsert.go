@@ -2,6 +2,7 @@ package opengauss
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 
 	"gorm.io/gorm"
@@ -22,6 +23,17 @@ var errUpsertNeedsColumn = errors.New(
 // unique key column in C/D mode, where ON DUPLICATE KEY UPDATE rejects it.
 var errUpsertKeyUpdateUnsupported = errors.New(
 	"opengauss: C/D databases do not allow ON DUPLICATE KEY UPDATE to assign a primary or unique key column")
+
+// errUpsertExcludedReference reports an excluded.<column> reference hidden
+// inside an expression. Only a plain clause.Column is translated to VALUES();
+// rewriting arbitrary SQL text would not be safe, so the builder fails closed.
+var errUpsertExcludedReference = errors.New(
+	"opengauss: excluded references inside expressions have no ON DUPLICATE KEY UPDATE translation; " +
+		"use clause.AssignmentColumns or a clause.Column with Table \"excluded\"")
+
+// excludedReference matches the excluded row qualifier in raw expression SQL,
+// with or without identifier quotes around the table name.
+var excludedReference = regexp.MustCompile("(?i)\\bexcluded[`\"]?\\s*\\.")
 
 // buildOnConflictMySQL renders clause.OnConflict for a B-compatibility
 // database, where INSERT ... ON CONFLICT is rejected with SQLSTATE 0A000
@@ -108,6 +120,10 @@ func buildOnConflictMySQLFor(c clause.Clause, builder clause.Builder, dropReturn
 
 	_, _ = builder.WriteString("ON DUPLICATE KEY UPDATE ")
 	for idx, assignment := range onConflict.DoUpdates {
+		if _, ok := assignment.Value.(clause.Column); !ok && containsExcludedReference(assignment.Value) {
+			_ = builder.AddError(errUpsertExcludedReference)
+			return
+		}
 		if idx > 0 {
 			_ = builder.WriteByte(',')
 		}
@@ -115,6 +131,31 @@ func buildOnConflictMySQLFor(c clause.Clause, builder clause.Builder, dropReturn
 		_ = builder.WriteByte('=')
 		writeMySQLAssignmentValue(builder, assignment.Value)
 	}
+}
+
+// containsExcludedReference reports whether value references the PostgreSQL
+// excluded row in a shape the MySQL assignment renderer cannot translate.
+func containsExcludedReference(value interface{}) bool {
+	switch v := value.(type) {
+	case clause.Column:
+		return strings.EqualFold(v.Table, "excluded")
+	case *clause.Column:
+		return v != nil && strings.EqualFold(v.Table, "excluded")
+	case clause.Expr:
+		if excludedReference.MatchString(v.SQL) {
+			return true
+		}
+		for _, arg := range v.Vars {
+			if containsExcludedReference(arg) {
+				return true
+			}
+		}
+	case *clause.Expr:
+		if v != nil {
+			return containsExcludedReference(*v)
+		}
+	}
+	return false
 }
 
 // writeMySQLAssignmentValue renders one update value. A reference to the

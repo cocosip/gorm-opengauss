@@ -29,6 +29,13 @@ var (
 	errSkip          = errors.New("skip")
 )
 
+const (
+	statusPass          = "pass"
+	statusFail          = "fail"
+	statusSkip          = "skip"
+	statusNotApplicable = "not_applicable"
+)
+
 type target struct {
 	name string
 	dsn  string
@@ -375,15 +382,15 @@ func caseBUpsertReturningBoundary(ctx context.Context, db *gorm.DB, _ *captureLo
 	return nil
 }
 
-func runTarget(ctx context.Context, t target) targetReport {
-	rep := targetReport{Name: t.name}
+func runTarget(ctx context.Context, t target) (rep targetReport) {
+	rep = targetReport{Name: t.name}
 	caps := &captureLogger{Interface: logger.Discard}
 	db, err := gorm.Open(opengauss.Open(t.dsn), &gorm.Config{
 		Logger:         caps,
 		TranslateError: true,
 	})
 	if err != nil {
-		rep.Cases = []caseReport{{Name: "open", Status: "fail", Error: err.Error()}}
+		rep.Cases = []caseReport{{Name: "open", Status: statusFail, Error: err.Error()}}
 		rep.Counts.Fail = 1
 		return rep
 	}
@@ -392,33 +399,38 @@ func runTarget(ctx context.Context, t target) targetReport {
 		rep.CompatibilityMode = dialector.CompatibilityMode()
 	}
 	defer func() {
-		_ = db.Migrator().DropTable(&runnerItem{}, &runnerQuoted{}, &runnerTypes{}, &runnerHstore{})
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
 	}()
 	if err := db.Migrator().DropTable(&runnerItem{}, &runnerQuoted{}, &runnerTypes{}, &runnerHstore{}); err != nil {
-		rep.Cases = []caseReport{{Name: "cleanup", Status: "skip", Error: err.Error()}}
-		rep.Counts.Skip = 1
+		rep.Cases = []caseReport{{Name: "setup", Status: statusFail, Error: err.Error()}}
+		rep.Counts.Fail = 1
 		return rep
 	}
+	defer func() {
+		if err := db.Migrator().DropTable(&runnerItem{}, &runnerQuoted{}, &runnerTypes{}, &runnerHstore{}); err != nil {
+			rep.Cases = append(rep.Cases, caseReport{Name: "cleanup", Status: statusFail, Error: err.Error()})
+			rep.Counts.Fail++
+		}
+	}()
 	db = db.WithContext(ctx)
 	for _, c := range cases {
 		result := caseReport{Name: c.name}
 		err := c.run(ctx, db, caps, rep.CompatibilityMode)
 		switch {
 		case err == nil:
-			result.Status = "pass"
+			result.Status = statusPass
 			rep.Counts.Pass++
 		case errors.Is(err, errNotApplicable):
-			result.Status = "not_applicable"
+			result.Status = statusNotApplicable
 			rep.Counts.NotApplicable++
 		case errors.Is(err, errSkip):
-			result.Status = "skip"
+			result.Status = statusSkip
 			result.Error = err.Error()
 			rep.Counts.Skip++
 		default:
-			result.Status = "fail"
+			result.Status = statusFail
 			result.Error = err.Error()
 			rep.Counts.Fail++
 		}

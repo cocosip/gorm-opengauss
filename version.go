@@ -39,10 +39,14 @@ func parseServerVersion(raw string) serverVersion {
 	version := serverVersion{raw: raw}
 	fields := strings.Fields(strings.TrimLeft(strings.TrimSpace(raw), "("))
 	for i, field := range fields {
-		if !startsWithDigit(field) {
+		if !startsLikeVersion(field) {
 			continue
 		}
-		version.major, version.minor, version.patch = parseVersionNumbers(field)
+		major, minor, patch, ok := parseVersionNumbers(field)
+		if !ok {
+			continue
+		}
+		version.major, version.minor, version.patch = major, minor, patch
 		version.known = true
 		if i > 0 && isProductToken(fields[i-1]) {
 			version.product = fields[i-1]
@@ -52,23 +56,36 @@ func parseServerVersion(raw string) serverVersion {
 	return version
 }
 
+// startsLikeVersion reports whether token can be a release number: digits
+// followed by nothing or by a dot-separated component. A date such as
+// "2025-09-20" is not a version, and neither is a bare build identifier.
+func startsLikeVersion(token string) bool {
+	digits := leadingDigits(token)
+	if digits == "" {
+		return false
+	}
+	rest := token[len(digits):]
+	return rest == "" || rest[0] == '.'
+}
+
 // parseVersionNumbers reads up to three dot-separated components, stopping at
-// the first that does not start with a digit.
-func parseVersionNumbers(token string) (major, minor, patch int) {
+// the first that does not start with a digit. It reports false when a
+// component overflows an int, so an unparsable banner stays unknown.
+func parseVersionNumbers(token string) (major, minor, patch int, ok bool) {
 	parts := strings.SplitN(token, ".", 3)
 	targets := []*int{&major, &minor, &patch}
 	for i, part := range parts {
 		digits := leadingDigits(part)
 		if digits == "" {
-			return major, minor, patch
+			return major, minor, patch, true
 		}
 		value, err := strconv.Atoi(digits)
 		if err != nil || value < 0 {
-			return major, minor, patch
+			return 0, 0, 0, false
 		}
 		*targets[i] = value
 	}
-	return major, minor, patch
+	return major, minor, patch, true
 }
 
 // leadingDigits returns the digit prefix of text.
@@ -78,11 +95,6 @@ func leadingDigits(text string) string {
 		i++
 	}
 	return text[:i]
-}
-
-// startsWithDigit reports whether text begins with an ASCII digit.
-func startsWithDigit(text string) bool {
-	return text != "" && text[0] >= '0' && text[0] <= '9'
 }
 
 // isProductToken reports whether token can be a product name before a version.

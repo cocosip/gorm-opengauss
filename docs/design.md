@@ -154,7 +154,8 @@ Rules:
 3. **The mode is read, not assumed.** A database's compatibility mode is a server property, so
    `Initialize` reads `datcompatibility` from `pg_database` (and `CompatibilityMode` can supply it instead).
    B, C and D reject `INSERT … ON CONFLICT` and need the MySQL upsert form (§5.6), so the builder is
-   installed for those three modes and nowhere else. B additionally rejects `RETURNING` on that statement,
+   installed for those three modes and nowhere else, and only when the caller did not supply its own
+   `ON CONFLICT` builder. B additionally rejects `RETURNING` on that statement,
    while C and D accept it but reject assigning a primary or unique key column. PG and A accept the
    PostgreSQL dialect this package emits. Mode-dependent semantics the dialect cannot emulate (A-mode
    empty-string-as-NULL, B-mode bare-`numeric` rounding) stay documented boundaries.
@@ -187,7 +188,8 @@ Initialize(db)
  │      CreateClauses = [INSERT, VALUES, ON CONFLICT, RETURNING]
  │      UpdateClauses = [UPDATE, SET, FROM, WHERE]
  │      DeleteClauses = [DELETE, FROM, WHERE]
- ├─ 6. Register no ClauseBuilders: GORM's defaults are already PostgreSQL syntax (§5.4–§5.6)
+ ├─ 6. Register the B/C/D `ON CONFLICT` builder when the mode needs it and the caller supplied none;
+ │      GORM's defaults are already PostgreSQL syntax for every other clause (§5.4–§5.6)
  ├─ 7. Attach the candidate pool to db.ConnPool only after every fallible step succeeded
  └─ 8. db.DB() works through the real *sql.DB; SavePointerDialectorInterface is implemented
 ```
@@ -226,7 +228,7 @@ GORM v1.31.2 closes the pool it obtains through `db.DB()` when `Dialector.Initia
 | Aspect | Behavior |
 | --- | --- |
 | `Name()` | `"opengauss"` |
-| `QuoteTo` | Double quotes in PG/A/C/D, backticks in B; embedded quote characters are doubled, dotted segments are quoted individually, already-quoted segments pass through; identifiers are never uppercased |
+| `QuoteTo` | Double quotes in PG/A/C/D, backticks in B; embedded active quote characters are doubled, dotted segments are quoted individually (dots inside quotes stay in that identifier), segments already quoted with the active character pass through; identifiers are never uppercased |
 | `BindVarTo` | `$n`, counters derived from `stmt.Vars` |
 | `DefaultValueOf` | `DEFAULT` |
 | `Explain` | `logger.ExplainSQL(sql, numericPlaceholder, '\'', vars...)` where `numericPlaceholder` matches `\$\d+` |
@@ -240,11 +242,12 @@ GORM v1.31.2 closes the pool it obtains through `db.DB()` when `Dialector.Initia
 ### 5.1 Identifiers
 
 `QuoteTo` wraps each dotted segment in `"` in the PostgreSQL-shaped modes and in backticks in a
-B-compatibility database, where a double-quoted token is a string literal. Embedded quote characters are
-doubled, and a segment already quoted (`"x"`, `` `x` ``, `[x]`) is left untouched so a caller's explicit
-SQL is not quoted twice. Names are never uppercased: GORM's naming strategy produces lower-case
-snake_case, and quoting makes the name exact while openGauss folds unquoted identifiers to lower case
-anyway.
+B-compatibility database, where a double-quoted token is a string literal. Embedded active quote
+characters are doubled. A segment already quoted with the mode's own quote character is left untouched so
+a caller's explicit SQL is not quoted twice; other quote characters are ordinary identifier characters
+and are escaped. Dots inside a quoted segment belong to that identifier rather than splitting it. Names
+are never uppercased: GORM's naming strategy produces lower-case snake_case, and quoting makes the name
+exact while openGauss folds unquoted identifiers to lower case anyway.
 
 The driver's own `CopyIn` and `Listener` helpers follow the same B-mode rule independently (v0.2.0). A
 mixed-case table and a reserved column name are covered by the integration suite, which passed in PG, A
@@ -332,12 +335,16 @@ deliberately narrow, because a half-rewritten conflict clause is worse than a re
 - `Columns` (the conflict target) is accepted and ignored: `ON DUPLICATE KEY UPDATE` has no target, and the
   row is identified by the primary or unique key. This is the only silent acceptance, and it matches the
   MySQL statement's semantics rather than weakening them.
-- `excluded.<column>` becomes `VALUES(<column>)`.
+- A plain `excluded.<column>` value (including `clause.AssignmentColumns`) becomes `VALUES(<column>)`.
+  `clause.Expr` values are rendered unchanged only when they do not reference `excluded`; an
+  `excluded.<column>` reference inside raw expression SQL or an expression variable has no safe generic
+  rewrite and returns `errUpsertExcludedReference` instead of emitting invalid `excluded` SQL.
 - `DoNothing` becomes a self-assignment: B uses the primary key (`"id"="id"`), while C and D assign the
   first non-key column because they reject updating a key. A model with no non-key column fails closed.
   `INSERT IGNORE` cannot be produced from a clause builder because it changes the statement prefix.
 - `UpdateAll` (what `Save` uses) and `DoUpdates` map directly, including expressions and `clause.Expr`
-  values. C and D reject assigning a primary or unique key column, so `UpdateAll` drops those columns;
+  values that do not reference `excluded`. C and D reject assigning a primary or unique key column, so
+  `UpdateAll` drops those columns;
   an explicit `DoUpdates` assignment to one returns `errUpsertKeyUpdateUnsupported` instead of being
   silently dropped.
 - `Where`, `TargetWhere` and `OnConstraint` have **no** MySQL equivalent, so the builder returns
@@ -382,8 +389,7 @@ An explicit `gorm:"type:..."` tag always wins: the dialect returns it unchanged 
 | Uint 64 | `numeric(20,0)`; an auto-increment key cannot be numeric → `bigserial`, capped at 2^63-1 |
 | Auto-increment Int/Uint | `smallserial` / `serial` / `bigserial` by width |
 | Float, `precision` set | `numeric(p,s)` when a scale is set, otherwise `numeric(p)` |
-| Float, `size <= 32` | `real` |
-| Float otherwise | `double precision` |
+| Float otherwise (`float32` and `float64`) | `double precision` |
 | String, `size > 0` | `varchar(n)` |
 | String, `DefaultStringSize > 0` | `varchar(n)` |
 | String otherwise | `text` |
@@ -488,27 +494,31 @@ openGauss catalogs, not copied blindly.
 
 | Kept from the generic migrator | Why it fits |
 | --- | --- |
-| `CreateTable`, `AddColumn`, `DropColumn`, `RenameColumn`, `AlterColumn` DDL forms | standard `ALTER TABLE` / `CREATE TABLE` syntax |
 | `CreateConstraint`, `DropConstraint`, `CreateIndex`, `MigrateColumnUnique`, `AutoMigrate` diffing | driven by `ColumnTypes` + this dialect's `DataTypeOf` |
-| `HasColumn`, `HasConstraint` | `information_schema.columns` / `table_constraints` |
+| `DropColumn`, `RenameColumn` | standard `ALTER TABLE … DROP/RENAME COLUMN` syntax; neither is overridden (and neither is in the recorded live suite yet) |
 
 | Overridden | Why |
 | --- | --- |
 | `CurrentDatabase` | the generic implementation runs MySQL's `SELECT DATABASE()`; catalog filters need `current_schema()` |
-| `HasTable`, `GetTables` | `information_schema.tables` with `table_type = 'BASE TABLE'` and `table_schema = current_schema()` |
-| `HasIndex` | `pg_indexes`, because `information_schema.statistics` does not exist on PostgreSQL-wire catalogs |
-| `GetIndexes` | `pg_index`/`pg_class`/`pg_attribute`; the generic implementation reports "not supported" |
-| `DropIndex`, `RenameIndex` | the generic forms are MySQL's `DROP INDEX name ON table` and `ALTER TABLE … RENAME INDEX` |
+| `HasTable`, `GetTables` | `information_schema.tables` with `table_type = 'BASE TABLE'`; an explicit `schema.table` filters its own schema, an unqualified model uses `current_schema()` |
+| `HasColumn`, `HasConstraint` | `information_schema.columns` / `table_constraints`; both apply the same explicit-schema filter and resolve Go field names |
+| `HasIndex` | `pg_indexes`, because `information_schema.statistics` does not exist on PostgreSQL-wire catalogs; explicit schemas filter `schemaname` |
+| `GetIndexes` | `pg_index`/`pg_class`/`pg_attribute`; the generic implementation reports "not supported"; explicit schemas filter `nspname` |
+| `DropIndex`, `RenameIndex` | the generic forms are MySQL's `DROP INDEX name ON table` and `ALTER TABLE … RENAME INDEX`; an explicit schema qualifies the index in PostgreSQL's two-part form |
 | `TableType` | the generic implementation reports "not supported" |
-| `ColumnTypes` | the generic implementation only exposes driver metadata: **no nullability, default, primary key, unique or comment**, and the driver reports unknown nullability by design. The override reads `information_schema.columns` (name, nullability, length, precision, scale, datetime precision, default, identity) plus `format_type(atttypid, atttypmod)` for the full type spelling and `pg_description` for comments, then merges `table_constraints`/`key_column_usage` for the primary-key and single-column unique flags |
-| `CreateTable` / `AddColumn` | comments are separate DDL: openGauss has no inline column comment, so the override emits `COMMENT ON COLUMN … IS …` after the table/column exists |
-| `MigrateColumn` | normalizes the live column before GORM's comparison: `format_type` spellings map to the generated ones (`character varying(n)`→`varchar(n)`, `character(n)`→`char(n)`, `timestamp(n) with time zone`→`timestamptz(n)`), precision is compared only when the model declares one, and primary keys are skipped as in the PostgreSQL driver, so a `serial` key is never rewritten. Comments are synced separately by `COMMENT ON COLUMN` |
-| `AlterColumn` | the generic form emits `ALTER COLUMN … TYPE` without a cast, which openGauss rejects when a conversion is needed. The override compares exact normalized type names, emits `TYPE … USING col::type`, maps a serial type to its integer base (a serial is not an ALTER target), and renders defaults as literals because DDL cannot take bind parameters |
+| `ColumnTypes` | the generic implementation only exposes driver metadata: **no nullability, default, primary key, unique or comment**, and the driver reports unknown nullability by design. The override reads `information_schema.columns` (name, nullability, length, precision, scale, datetime precision, default, identity) plus `format_type(atttypid, atttypmod)` for the full type spelling and `pg_description` for comments, then merges `table_constraints`/`key_column_usage` for the primary-key and single-column unique flags. `DatabaseTypeName()` is the base type without modifiers; `ColumnType()` keeps the full `format_type` spelling |
+| `CreateTable` / `AddColumn` | comments are separate DDL: openGauss has no inline column comment, so the override emits `COMMENT ON COLUMN schema.table.column IS …` after the table/column exists. The table is the model's explicit table if it has one; fields with `-:migration` are skipped |
+| `MigrateColumn` | compares the declared type (including explicit `type:` tag spellings) with the full live type through one canonical form: aliases such as `int4`/`integer`, `decimal(n,s)`/`numeric(n,s)` and long time-zone spellings compare equal, `numeric(p)` equals `numeric(p,0)`, and length/precision/scale changes are still detected. Primary keys are skipped as in the PostgreSQL driver, so a `serial` key is never rewritten. When the types are equivalent GORM's generic diff handles nullability, defaults and comments through a view of the declared spelling; when they differ the override calls `AlterColumn` directly. Comments are synced separately by `COMMENT ON COLUMN` and only when changed. Catalog reads go through a `queryRaw` helper that temporarily leaves `DryRun`, so a dry-run `AutoMigrate` can log the DDL it would run |
+| `AlterColumn` | the generic form emits `ALTER COLUMN … TYPE` without a cast, which openGauss rejects when a conversion is needed. The override compares canonical type names, emits `TYPE … USING col::type`, maps a serial type to its integer base (a serial is not an ALTER target), updates nullability and defaults, and renders defaults as literals because DDL cannot take bind parameters. `default:(-)` means no managed default: the live default is dropped or left alone, never rendered as `SET DEFAULT (-)` |
 
 Additional rules:
 
 - `CreateIndexAfterCreateTable: true`: openGauss, like PostgreSQL, has no inline `INDEX` clause inside
   `CREATE TABLE`, so indexes are emitted after the table.
+- **Explicit schemas are honored everywhere.** A model whose `TableName()` returns `schema.table`
+  reaches the migrator as `stmt.Table = table` with `stmt.Schema.Table` still qualified; catalog
+  queries, comments and index DDL resolve the schema from that or from a string table name, while an
+  unqualified model keeps `current_schema()` / search-path resolution.
 - **Catalog assumptions must be verified, not assumed.** openGauss carries a PostgreSQL 9.2-compatible
   catalog in front of newer syntax: the PostgreSQL driver's own `ColumnTypes` query selects
   `identity_increment`, a PG 10+ column that is expected to be absent here, so this dialect does not
@@ -517,7 +527,9 @@ Additional rules:
   not assumptions. Anything the server rejects gets an explicit flag or a different DDL form, never a
   relaxed test.
 - `MigrateColumn` must be idempotent: the acceptance test runs `AutoMigrate` twice and asserts the second
-  run emits no `ALTER` (the failure mode the sibling KingbaseES project hit live).
+  run emits no `ALTER` (the failure mode the sibling KingbaseES project hit live). The offline suite
+  additionally pins explicit type-tag aliases, changed precision/scale, long time-zone tags with a
+  `CURRENT_TIMESTAMP` default, `default:(-)`, ignored migration fields and dry-run introspection.
 - AutoMigrate never creates named types, extensions or arrays.
 - **Boolean literal defaults cannot be compared.** Verified live: `pg_get_expr` and
   `information_schema.columns.column_default` record `DEFAULT true`, `DEFAULT false` and `DEFAULT 'true'`
@@ -595,9 +607,10 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
   the transaction boundary. `WithConn` refuses that case rather than silently doing it.
 - A COPY statement, cursor or listener belongs to the connection or transaction that created it and must
   not outlive it.
-- The pool comes from `db.Statement.ConnPool`: a `*sql.Conn` is used as-is and never closed, a `*sql.DB`
-  lends one connection that is returned before `WithConn` returns, a `*sql.Tx` is refused with
-  `errWithConnTx`, and any other `gorm.ConnPool` — a prepared-statement wrapper — is refused with
+- The pool comes from `db.Statement.ConnPool`: GORM's `PrepareStmt` wrapper (`*gorm.PreparedStmtDB`) is
+  unwrapped to the underlying pool; a `*sql.Conn` is used as-is and never closed, a `*sql.DB` lends one
+  connection that is returned before `WithConn` returns, a `*sql.Tx` or prepared transaction
+  (`*gorm.PreparedStmtTX`) is refused with `errWithConnTx`, and any other `gorm.ConnPool` is refused with
   `errWithConnNoPool`.
 - This is M3: no GORM statement depends on it, and it is not a plugin.
 
@@ -666,7 +679,8 @@ Rules:
   `.golangci.yml`, so a Windows checkout with `core.autocrlf=true` cannot make `gofmt -l` disagree with
   Linux CI.
 - CI never needs a database. A release is cut only from a commit whose development plan shows every
-  in-scope task `✅`.
+  in-scope task `✅`. For the first release, M1 and M3 are in scope; the openGauss 6.x/5.x part of M2
+  (G30/G33) remains open and is not claimed.
 
 ---
 
@@ -692,16 +706,17 @@ Rules:
 | R5 | openGauss' PostgreSQL 9.2-era catalog may lack PG 10+ columns and syntax used by the PostgreSQL driver (`identity_increment`, `CREATE INDEX IF NOT EXISTS`) | Select only verified columns, detect serial through `nextval(...)`, verify each DDL form live, keep a fallback spelling per rejected form |
 | R6 | The driver reports unknown nullability | Read nullability from `information_schema.columns`; never infer it from driver metadata |
 | R7 | Exact decimals, JSON, UUID, arrays and vectors arrive as text | Document `string`/`Scanner`/`json.RawMessage` usage; test `float64`, `string` and `uint64` scan paths |
-| R8 | Database compatibility modes change server semantics (A: empty string is NULL; B: bare `numeric` rounds; B/C/D: `ON CONFLICT` rejected; B/C/D upsert key rules) | Treat modes as a server property: map Go floats to `real`/`double precision`, document the rest, and make each mode its own M2 acceptance target |
+| R8 | Database compatibility modes change server semantics (A: empty string is NULL; B: bare `numeric` rounds; B/C/D: `ON CONFLICT` rejected; B/C/D upsert key rules) | Treat modes as a server property: map Go floats without a declared precision to `double precision`, document the rest, and make each mode its own M2 acceptance target |
 | R9 | Identifier folding and the 63-byte limit | Always quote; install `IdentifierMaxLength: 63` when the caller supplied no naming strategy |
-| R10 | GORM closes `db.DB()` when `Initialize` fails | Attach the pool last, close only owned pools, test caller-pool usability through `gorm.Open` |
+| R10 | GORM closes `db.DB()` when `Initialize` fails, and also when its automatic ping fails | Attach the pool last and close only owned pools; test caller-pool usability through `gorm.Open`. GORM's own ping-failure close still applies to an external pool, so the README tells shared-pool callers to use `DisableAutomaticPing: true` when they own connectivity |
 | R11 | `sslmode` defaults to `prefer`; a plaintext-only listener fails to connect | Quick start always passes `sslmode`; README explains the default and the no-downgrade rule |
-| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`NewConnectorFromConfig`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion` and the v0.2.0 helpers this dialect documents, and re-run the whole matrix on every upgrade — v0.1.1 → v0.1.2 was re-verified live; v0.2.0 keeps `go build`, `go vet`, the offline suite and lint green, and its live re-run is tracked as G24 |
+| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`NewConnectorFromConfig`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion` and the v0.2.0 helpers this dialect documents, and re-run the whole matrix on every upgrade — v0.1.1 → v0.1.2 was re-verified live; v0.2.0 keeps `go build`, `go vet`, the offline suite and lint green, and its live re-run is recorded as G24 |
 | R13 | A lost `COMMIT` answer has an unknown outcome | Never retried; documented; error translation returns the driver error unchanged |
 | R14 | Users expect dolphin, CE, logical replication or oGRAC support | Named explicitly as non-goals (§1.3); no partial or guessed support |
 | R15 | A B-compatibility database rejects `RETURNING` on **any** upsert (SQLSTATE `0A000`, live for both `ON DUPLICATE KEY UPDATE` and `ON CONFLICT`, which the server rewrites internally) | The B-mode conflict builder drops `RETURNING` (§5.5); the dialect reads back no generated value for an upsert, `RowsAffected` stays correct, and `Save` of rows that carry their key is unaffected. There is no syntax-level workaround; §5.6 records the only two correct application patterns (write-then-read, update-then-insert). Reported upstream, not emulated |
 | R16 | A boolean literal column default is recorded as the text `false` whatever its value (live, `pg_get_expr` and `column_default`) | Report the declared default for that unresolved literal (§7) so AutoMigrate is stable; a real default change on a boolean column needs manual DDL. Reported upstream |
-| R18 | In a B database `<=>` is MySQL's null-safe equality, so a vector cosine distance written that way returns a boolean and sorts silently wrong | Document the verified alternatives (`<->`, `<#>`, the four distance functions) in §6.2 and the README, and pin every one of them with a live test that also proves `<=>` returns boolean there | **Resolved in driver v0.1.2**: a `driver.NamedValueChecker` on the connection and the statement sends that value as decimal text (§6.2). The dialect had a temporary `BindVarTo` rewrite for v0.1.0 and removed it; the `18446744073709551615` boundary is covered by the live suite on v0.1.2 |
+| R17 | `database/sql`'s default converter rejects a `uint64` above `MaxInt64` | **Resolved in driver v0.1.2**: a `driver.NamedValueChecker` on the connection and the statement sends that value as decimal text (§6.2). The dialect had a temporary `BindVarTo` rewrite for v0.1.0 and removed it; the `18446744073709551615` boundary is covered by the live suite on v0.1.2 |
+| R18 | In a B database `<=>` is MySQL's null-safe equality, so a vector cosine distance written that way returns a boolean and sorts silently wrong | Document the verified alternatives (`<->`, `<#>`, the four distance functions) in §6.2 and the README, and pin every one of them with a live test that also proves `<=>` returns boolean there |
 
 ---
 

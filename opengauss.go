@@ -148,15 +148,18 @@ func (d *Dialector) Initialize(db *gorm.DB) error {
 		DeleteClauses: []string{"DELETE", "FROM", "WHERE"},
 	})
 
-	switch d.Config.compat {
-	case compatMySQL:
-		// B rejects INSERT ... ON CONFLICT and also rejects RETURNING on the
-		// MySQL upsert form (upsert.go).
-		db.ClauseBuilders["ON CONFLICT"] = buildOnConflictMySQL
-	case compatC, compatD:
-		// C and D reject INSERT ... ON CONFLICT too, but accept RETURNING on
-		// ON DUPLICATE KEY UPDATE, so keep the RETURNING clause there.
-		db.ClauseBuilders["ON CONFLICT"] = buildOnConflictMySQLKeepReturning
+	// A builder supplied by the caller wins, as in GORM's own drivers.
+	if _, ok := db.ClauseBuilders["ON CONFLICT"]; !ok {
+		switch d.Config.compat {
+		case compatMySQL:
+			// B rejects INSERT ... ON CONFLICT and also rejects RETURNING on the
+			// MySQL upsert form (upsert.go).
+			db.ClauseBuilders["ON CONFLICT"] = buildOnConflictMySQL
+		case compatC, compatD:
+			// C and D reject INSERT ... ON CONFLICT too, but accept RETURNING on
+			// ON DUPLICATE KEY UPDATE, so keep the RETURNING clause there.
+			db.ClauseBuilders["ON CONFLICT"] = buildOnConflictMySQLKeepReturning
+		}
 	}
 
 	// Attached last: on failure above, db.ConnPool stays nil, so gorm.Open
@@ -217,6 +220,11 @@ func (d *Dialector) readServerInfo(pool gorm.ConnPool) (serverInfo, error) {
 	}
 
 	if d.Config.SkipInitializeWithVersion {
+		return info, nil
+	}
+	if info.version.raw != "" && info.compat != "" {
+		// Both diagnostics were supplied, so there is nothing to ask the
+		// server and no reason to borrow a connection.
 		return info, nil
 	}
 

@@ -26,7 +26,7 @@
 //
 // Since driver v0.1.3 a []byte parameter is a bytea value written in the hex
 // form, so a bytea column takes a plain []byte. Bytea stays available for the
-// explicit nil/empty distinction. Four other boundaries reach users of this
+// explicit nil/empty distinction. Five other boundaries reach users of this
 // package:
 //
 //   - numeric, JSON, UUID, interval and array values arrive as text; keep them
@@ -38,13 +38,15 @@
 //     EnableInfinityTs helper.
 //   - The driver has no LastInsertId; generated keys come from RETURNING.
 //   - A uint64 above MaxInt64 is accepted: the driver converts it to decimal
-//     text, and uint64 columns map to numeric(20,0) accordingly.
+//     text, and uint64 columns map to numeric(20,0). An auto-increment uint64
+//     key maps to bigserial instead and caps at 2^63-1.
 //
 // # Driver extensions
 //
 // WithConn hands the statement's *sql.Conn to code that needs one (COPY ... TO
-// STDOUT, DetectVectorTypes, DetectCapabilities, a listener), returns a borrowed connection, and
-// refuses to borrow a second one inside a transaction.
+// STDOUT, DetectVectorTypes, DetectCapabilities, a listener), returns a borrowed
+// connection, unwraps GORM's PrepareStmt pool wrapper, and refuses to borrow a
+// second one inside a transaction.
 //
 // The logical-replication helpers CreateLogicalSlot, DropLogicalSlot,
 // ReadLogicalChanges and PeekLogicalChanges take a *sql.DB, so reach them
