@@ -8,8 +8,10 @@ package integration_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"reflect"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	obdriver "github.com/cocosip/go-opengauss"
+	"github.com/cocosip/go-opengauss/hstore"
 	"github.com/cocosip/gorm-opengauss"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -109,6 +112,41 @@ type arrayDocument struct {
 }
 
 func (arrayDocument) TableName() string { return "og_it_arrays" }
+
+// hstoreDocument exercises the driver's hstore value type. GORM assigns no
+// column type to the map, so the tag is required, like an array.
+type hstoreDocument struct {
+	ID    uint64        `gorm:"primaryKey"`
+	Attrs hstore.Hstore `gorm:"type:hstore"`
+}
+
+func (hstoreDocument) TableName() string { return "og_it_hstore" }
+
+// nullTimeDocument exercises the driver's nullable timestamp value.
+type nullTimeDocument struct {
+	ID uint64 `gorm:"primaryKey"`
+	At obdriver.NullTime
+}
+
+func (nullTimeDocument) TableName() string { return "og_it_nulltime" }
+
+// binaryDocument exercises prepared statements with binary results.
+type binaryDocument struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:20"`
+	Data []byte `gorm:"type:bytea"`
+}
+
+func (binaryDocument) TableName() string { return "og_it_binary" }
+
+// quotedDocument uses names that require quoting, including a reserved word.
+type quotedDocument struct {
+	ID         uint64 `gorm:"primaryKey"`
+	Select     string `gorm:"column:select;size:20"`
+	MixedLabel string `gorm:"column:MixedLabel;size:20"`
+}
+
+func (quotedDocument) TableName() string { return "og_it_Quoted" }
 
 // migrationV1 and migrationV2 describe the same table before and after an
 // incremental AutoMigrate: a widened column and two new ones.
@@ -240,6 +278,34 @@ func TestOpenGaussServerIdentity(t *testing.T) {
 	}
 	if err := sqlDB.PingContext(context.Background()); err != nil {
 		t.Fatalf("ping: %v", err)
+	}
+}
+
+// TestOpenGaussCompatibilityBoundaries pins the two mode-dependent server
+// semantics the dialector documents instead of emulating: A turns an empty
+// string into NULL and B rounds a bare numeric to its decimal(10,0) spelling.
+func TestOpenGaussCompatibilityBoundaries(t *testing.T) {
+	requireDSN(t)
+	mode := compatibilityMode(t)
+
+	var emptyIsNull bool
+	if err := db.Raw("SELECT ''::text IS NULL").Scan(&emptyIsNull).Error; err != nil {
+		t.Fatalf("empty-string query: %v", err)
+	}
+	if emptyIsNull != (mode == "A") {
+		t.Fatalf("empty string IS NULL = %v in mode %s, want %v", emptyIsNull, mode, mode == "A")
+	}
+
+	var numeric string
+	if err := db.Raw("SELECT 1.5::numeric::text").Scan(&numeric).Error; err != nil {
+		t.Fatalf("bare numeric query: %v", err)
+	}
+	wantNumeric := "1.5"
+	if mode == "B" {
+		wantNumeric = "2"
+	}
+	if numeric != wantNumeric {
+		t.Fatalf("1.5::numeric::text = %q in mode %s, want %q", numeric, mode, wantNumeric)
 	}
 }
 
@@ -492,6 +558,40 @@ func TestOpenGaussPaginationAndLocking(t *testing.T) {
 	}
 	if err := db.Clauses(clause.Locking{Strength: "SHARE"}).Limit(1).Find(&locked).Error; err != nil {
 		t.Fatalf("FOR SHARE: %v", err)
+	}
+	if err := db.Clauses(clause.Locking{Strength: "KEY SHARE"}).Limit(1).Find(&locked).Error; err != nil {
+		t.Fatalf("FOR KEY SHARE: %v", err)
+	}
+	if err := db.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+		Limit(1).Find(&locked).Error; err != nil {
+		t.Fatalf("FOR UPDATE SKIP LOCKED: %v", err)
+	}
+}
+
+// TestOpenGaussUpsertReturnsKey pins the mode difference: PG/A/C/D return the
+// existing row's generated key from an upsert, while B cannot return it.
+func TestOpenGaussUpsertReturnsKey(t *testing.T) {
+	requireCleanTables(t)
+
+	existing := account{Name: "key-return", Balance: 1}
+	if err := db.Create(&existing).Error; err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	upserted := account{Name: "key-return", Balance: 2}
+	if err := db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "name"}},
+		DoUpdates: clause.Assignments(map[string]any{"balance": 2}),
+	}).Create(&upserted).Error; err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if compatibilityMode(t) == "B" {
+		if upserted.ID != 0 {
+			t.Fatalf("B-mode upsert returned generated key %d; the documented boundary changed", upserted.ID)
+		}
+		return
+	}
+	if upserted.ID != existing.ID {
+		t.Fatalf("upsert returned key %d, want %d", upserted.ID, existing.ID)
 	}
 }
 
@@ -752,7 +852,7 @@ func TestOpenGaussVectorRoundTrip(t *testing.T) {
 	// own. In a B-compatibility database <=> is MySQL's null-safe equality, so
 	// the cosine spelling is shadowed there; <-> is unambiguous.
 	var distance float64
-	if err := db.Raw(`SELECT "embedding" <-> '[1,2,3]' FROM "og_it_vectors" WHERE "id" = ?`,
+	if err := db.Raw(`SELECT embedding <-> '[1,2,3]' FROM og_it_vectors WHERE id = ?`,
 		created.ID).Scan(&distance).Error; err != nil {
 		t.Fatalf("distance query: %v", err)
 	}
@@ -792,8 +892,8 @@ func TestOpenGaussUpsertCannotReturnInCompatibilityB(t *testing.T) {
 		t.Skipf("compatibility mode is %q, not B", mode)
 	}
 
-	err := db.Exec(`INSERT INTO "og_it_accounts" ("id", "name") VALUES (1, 'probe')
-		ON CONFLICT ("id") DO UPDATE SET "name" = EXCLUDED."name" RETURNING "id"`).Error
+	err := db.Exec(`INSERT INTO og_it_accounts (id, name) VALUES (1, 'probe')
+		ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name RETURNING id`).Error
 	if err == nil {
 		t.Fatalf("the server accepted ON CONFLICT ... RETURNING; the documented boundary changed")
 	}
@@ -853,7 +953,7 @@ func TestOpenGaussVectorDistanceOperators(t *testing.T) {
 	probe := func(expression string) (value, typeName string) {
 		t.Helper()
 		err := db.Raw(`SELECT (`+expression+`)::text, pg_typeof(`+expression+`)::text
-			FROM "og_it_vectors" WHERE "id" = ?`, created.ID).Row().Scan(&value, &typeName)
+			FROM og_it_vectors WHERE id = ?`, created.ID).Row().Scan(&value, &typeName)
 		if err != nil {
 			t.Fatalf("%s: %v", expression, err)
 		}
@@ -864,12 +964,12 @@ func TestOpenGaussVectorDistanceOperators(t *testing.T) {
 		expression string
 		want       string
 	}{
-		{`"embedding" <-> '[1,2,3]'`, "0"},                               // L2 distance
-		{`"embedding" <#> '[1,2,3]'`, "-14"},                             // negative inner product
-		{`l2_distance("embedding", '[1,2,3]')`, "0"},                     // function form
-		{`cosine_distance("embedding", '[1,2,3]')`, "0"},                 // function form
-		{`inner_product("embedding", '[1,2,3]')`, "14"},                  // function form
-		{`vector_negative_inner_product("embedding", '[1,2,3]')`, "-14"}, // function form
+		{`embedding <-> '[1,2,3]'`, "0"},                               // L2 distance
+		{`embedding <#> '[1,2,3]'`, "-14"},                             // negative inner product
+		{`l2_distance(embedding, '[1,2,3]')`, "0"},                     // function form
+		{`cosine_distance(embedding, '[1,2,3]')`, "0"},                 // function form
+		{`inner_product(embedding, '[1,2,3]')`, "14"},                  // function form
+		{`vector_negative_inner_product(embedding, '[1,2,3]')`, "-14"}, // function form
 	}
 	for _, testCase := range cases {
 		value, typeName := probe(testCase.expression)
@@ -888,8 +988,8 @@ func TestOpenGaussVectorDistanceOperators(t *testing.T) {
 	}
 	// In a B-compatibility database <=> is MySQL's null-safe equality: it
 	// returns boolean and would sort silently instead of by distance.
-	same, sameType := probe(`"embedding" <=> '[1,2,3]'`)
-	other, otherType := probe(`"embedding" <=> '[3,2,1]'`)
+	same, sameType := probe(`embedding <=> '[1,2,3]'`)
+	other, otherType := probe(`embedding <=> '[3,2,1]'`)
 	if sameType != "boolean" || otherType != "boolean" {
 		t.Fatalf("<=> types = (%s, %s), want boolean", sameType, otherType)
 	}
@@ -979,5 +1079,244 @@ func TestOpenGaussArrayRoundTrip(t *testing.T) {
 		if strings.HasPrefix(trimmed, "ALTER TABLE") || strings.HasPrefix(trimmed, "COMMENT ON") {
 			t.Fatalf("a repeated AutoMigrate emitted %q", statement)
 		}
+	}
+}
+
+// TestOpenGaussHstoreRoundTrip pins the driver v0.2.0 hstore value through
+// AutoMigrate, Create and First. The extension may be absent; that is a skip.
+func TestOpenGaussHstoreRoundTrip(t *testing.T) {
+	requireDSN(t)
+	var probe string
+	if err := db.Raw(`SELECT 'a=>1'::hstore`).Scan(&probe).Error; err != nil {
+		t.Skipf("hstore is unavailable in this database: %v", err)
+	}
+
+	t.Cleanup(func() { _ = db.Migrator().DropTable(&hstoreDocument{}) })
+	if err := db.AutoMigrate(&hstoreDocument{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	want := hstore.Hstore{Map: map[string]sql.NullString{
+		"a": {String: "1", Valid: true},
+		"b": {},
+		"c": {String: `x "y" \z`, Valid: true},
+	}}
+	created := hstoreDocument{Attrs: want}
+	if err := db.Create(&created).Error; err != nil {
+		t.Fatalf("Create hstore: %v", err)
+	}
+	if created.ID == 0 {
+		t.Fatalf("the key was not populated")
+	}
+
+	var loaded hstoreDocument
+	if err := db.First(&loaded, created.ID).Error; err != nil {
+		t.Fatalf("First hstore: %v", err)
+	}
+	if !reflect.DeepEqual(loaded.Attrs.Map, want.Map) {
+		t.Fatalf("hstore round trip = %#v, want %#v", loaded.Attrs.Map, want.Map)
+	}
+
+	null := hstoreDocument{}
+	if err := db.Create(&null).Error; err != nil {
+		t.Fatalf("Create NULL hstore: %v", err)
+	}
+	var loadedNull hstoreDocument
+	if err := db.First(&loadedNull, null.ID).Error; err != nil {
+		t.Fatalf("First NULL hstore: %v", err)
+	}
+	if loadedNull.Attrs.Map != nil {
+		t.Fatalf("NULL hstore = %#v, want nil", loadedNull.Attrs.Map)
+	}
+}
+
+// TestOpenGaussNullTimeRoundTrip pins the driver v0.2.0 nullable timestamp
+// through GORM's field mapping.
+func TestOpenGaussNullTimeRoundTrip(t *testing.T) {
+	requireDSN(t)
+	t.Cleanup(func() { _ = db.Migrator().DropTable(&nullTimeDocument{}) })
+	if err := db.AutoMigrate(&nullTimeDocument{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	stamp := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	created := nullTimeDocument{At: obdriver.NullTime{Time: stamp, Valid: true}}
+	if err := db.Create(&created).Error; err != nil {
+		t.Fatalf("Create null time: %v", err)
+	}
+	var loaded nullTimeDocument
+	if err := db.First(&loaded, created.ID).Error; err != nil {
+		t.Fatalf("First: %v", err)
+	}
+	if !loaded.At.Valid || !loaded.At.Time.Equal(stamp) {
+		t.Fatalf("NullTime = %v, valid %v; want %v", loaded.At.Time, loaded.At.Valid, stamp)
+	}
+
+	missing := nullTimeDocument{}
+	if err := db.Create(&missing).Error; err != nil {
+		t.Fatalf("Create NULL timestamp: %v", err)
+	}
+	var loadedMissing nullTimeDocument
+	if err := db.First(&loadedMissing, missing.ID).Error; err != nil {
+		t.Fatalf("First NULL timestamp: %v", err)
+	}
+	if loadedMissing.At.Valid {
+		t.Fatalf("NULL timestamp = %v, want invalid", loadedMissing.At.Time)
+	}
+}
+
+// TestOpenGaussQuotedIdentifiers pins GORM-generated SQL for a mixed-case table
+// and a reserved column name. The compatibility mode dictates the quote style;
+// a B-mode failure here is the signal to switch QuoteTo to backticks there.
+func TestOpenGaussQuotedIdentifiers(t *testing.T) {
+	requireDSN(t)
+	t.Cleanup(func() { _ = db.Migrator().DropTable(&quotedDocument{}) })
+	if err := db.AutoMigrate(&quotedDocument{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	created := quotedDocument{Select: "reserved", MixedLabel: "mixed"}
+	if err := db.Create(&created).Error; err != nil {
+		t.Fatalf("Create with quoted names: %v", err)
+	}
+	if created.ID == 0 {
+		t.Fatalf("the key was not populated")
+	}
+	var loaded quotedDocument
+	if err := db.First(&loaded, created.ID).Error; err != nil {
+		t.Fatalf("First with quoted names: %v", err)
+	}
+	if loaded.Select != "reserved" || loaded.MixedLabel != "mixed" {
+		t.Fatalf("quoted identifier round trip = %+v", loaded)
+	}
+}
+
+// TestOpenGaussPreparedBinaryResults runs the suite's CRUD through GORM's
+// prepared-statement cache with the driver's opt-in binary result format.
+func TestOpenGaussPreparedBinaryResults(t *testing.T) {
+	requireDSN(t)
+
+	cfg, err := obdriver.ParseDSN(dsn)
+	if err != nil {
+		t.Fatalf("ParseDSN: %v", err)
+	}
+	cfg.PreparedBinaryResults = true
+	connector, err := obdriver.NewConnectorFromConfig(*cfg)
+	if err != nil {
+		t.Fatalf("NewConnectorFromConfig: %v", err)
+	}
+	sqlDB := sql.OpenDB(connector)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	prepared, err := gorm.Open(opengauss.New(opengauss.Config{Conn: sqlDB}), &gorm.Config{
+		PrepareStmt: true,
+		Logger:      logger.Discard,
+	})
+	if err != nil {
+		t.Fatalf("gorm.Open with prepared statements: %v", err)
+	}
+	t.Cleanup(func() { _ = prepared.Migrator().DropTable(&binaryDocument{}) })
+	if err := prepared.AutoMigrate(&binaryDocument{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	created := binaryDocument{Name: "binary", Data: []byte{0x00, 0xff, 0x41}}
+	if err := prepared.Create(&created).Error; err != nil {
+		t.Fatalf("Create with prepared statements: %v", err)
+	}
+	var loaded binaryDocument
+	if err := prepared.First(&loaded, created.ID).Error; err != nil {
+		t.Fatalf("First with prepared statements: %v", err)
+	}
+	if loaded.Name != created.Name || !bytes.Equal(loaded.Data, created.Data) {
+		t.Fatalf("prepared binary round trip = %+v, want %+v", loaded, created)
+	}
+}
+
+// TestOpenGaussWithConnCapabilities checks the documented WithConn bridge for
+// the driver v0.2.0 capability report.
+func TestOpenGaussWithConnCapabilities(t *testing.T) {
+	requireDSN(t)
+
+	caps, err := opengauss.WithConn(db, func(ctx context.Context, conn *sql.Conn) (obdriver.Capabilities, error) {
+		return obdriver.DetectCapabilities(ctx, conn)
+	})
+	if err != nil {
+		t.Fatalf("WithConn(DetectCapabilities): %v", err)
+	}
+	if !caps.VersionKnown || caps.Version.Product == "" {
+		t.Fatalf("version = %+v, known %v; want a product banner", caps.Version, caps.VersionKnown)
+	}
+	for name, capability := range map[string]obdriver.Capability{
+		"Hstore":          caps.Hstore,
+		"VectorTypes":     caps.VectorTypes,
+		"LogicalDecoding": caps.LogicalDecoding,
+		"ListenNotify":    caps.ListenNotify,
+		"CopyProgress":    caps.CopyProgress,
+	} {
+		if capability.State == obdriver.CapabilityUnknown || capability.Evidence == "" {
+			t.Fatalf("%s = %+v, want a resolved state with evidence", name, capability)
+		}
+	}
+}
+
+// TestOpenGaussLogicalReplicationHelpers exercises the driver v0.2.0 logical
+// decoding helpers through the *sql.DB the dialector exposes.
+func TestOpenGaussLogicalReplicationHelpers(t *testing.T) {
+	requireDSN(t)
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB(): %v", err)
+	}
+	ctx := context.Background()
+	slot := fmt.Sprintf("og_it_slot_%d", time.Now().UnixNano())
+	table := fmt.Sprintf("og_it_logical_%d", time.Now().UnixNano())
+	if err := obdriver.CreateLogicalSlot(ctx, sqlDB, slot, "mppdb_decoding"); err != nil {
+		t.Skipf("logical decoding is unavailable for this account or build: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = obdriver.DropLogicalSlot(cleanupCtx, sqlDB, slot)
+		_ = db.Exec("DROP TABLE IF EXISTS " + table).Error
+	})
+
+	if err := db.Exec("CREATE TABLE " + table + " (id integer, label text)").Error; err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if err := db.Exec("INSERT INTO "+table+" (id, label) VALUES ($1, $2)", 1, "hello").Error; err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	containsInsert := func(changes []obdriver.LogicalChange) bool {
+		for _, change := range changes {
+			if strings.Contains(change.Data, table) &&
+				strings.Contains(change.Data, `"op_type":"INSERT"`) {
+				return true
+			}
+		}
+		return false
+	}
+	peeked, err := obdriver.PeekLogicalChanges(ctx, sqlDB, slot, 0)
+	if err != nil {
+		t.Fatalf("PeekLogicalChanges: %v", err)
+	}
+	if !containsInsert(peeked) {
+		t.Fatalf("PeekLogicalChanges did not return the INSERT for %s", table)
+	}
+	consumed, err := obdriver.ReadLogicalChanges(ctx, sqlDB, slot, 10)
+	if err != nil {
+		t.Fatalf("ReadLogicalChanges: %v", err)
+	}
+	if !containsInsert(consumed) {
+		t.Fatalf("ReadLogicalChanges did not return the INSERT for %s", table)
+	}
+	empty, err := obdriver.ReadLogicalChanges(ctx, sqlDB, slot, 0)
+	if err != nil {
+		t.Fatalf("second ReadLogicalChanges: %v", err)
+	}
+	if containsInsert(empty) {
+		t.Fatalf("the slot returned the INSERT again after it was consumed")
 	}
 }

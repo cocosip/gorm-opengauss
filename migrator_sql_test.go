@@ -244,7 +244,7 @@ func TestMigratorAddColumnEmitsComment(t *testing.T) {
 
 	recorded := statements()
 	requireStatementContaining(t, recorded, `ALTER TABLE "og_users" ADD "note"`)
-	requireStatementContaining(t, recorded, `COMMENT ON COLUMN "og_users"."note" IS 'user note'`)
+	requireStatementContaining(t, recorded, `COMMENT ON COLUMN "og_users"."note" IS E'user note'`)
 }
 
 func TestMigrateColumnSkipsPrimaryKeys(t *testing.T) {

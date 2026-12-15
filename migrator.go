@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 
+	obdriver "github.com/cocosip/go-opengauss"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/migrator"
@@ -433,7 +434,7 @@ func (m Migrator) commentColumns(value interface{}, only string) error {
 			}
 			if err := m.DB.Exec("COMMENT ON COLUMN ? IS ?",
 				clause.Column{Table: stmt.Table, Name: field.DBName},
-				clause.Expr{SQL: quoteLiteral(field.Comment)}).Error; err != nil {
+				clause.Expr{SQL: obdriver.QuoteLiteral(field.Comment)}).Error; err != nil {
 				return err
 			}
 		}
@@ -629,10 +630,20 @@ func normalizeTypeName(name string) string {
 	switch {
 	case strings.HasSuffix(name, " with time zone"):
 		base := strings.TrimSuffix(name, " with time zone")
-		return "timestamptz" + strings.TrimPrefix(base, "timestamp")
+		switch {
+		case strings.HasPrefix(base, "timestamp"):
+			return "timestamptz" + strings.TrimPrefix(base, "timestamp")
+		case strings.HasPrefix(base, "time"):
+			return "timetz" + strings.TrimPrefix(base, "time")
+		}
 	case strings.HasSuffix(name, " without time zone"):
 		base := strings.TrimSuffix(name, " without time zone")
-		return "timestamp" + strings.TrimPrefix(base, "timestamp")
+		switch {
+		case strings.HasPrefix(base, "timestamp"):
+			return "timestamp" + strings.TrimPrefix(base, "timestamp")
+		case strings.HasPrefix(base, "time"):
+			return "time" + strings.TrimPrefix(base, "time")
+		}
 	case strings.HasPrefix(name, "character varying"):
 		return "varchar" + strings.TrimPrefix(name, "character varying")
 	case strings.HasPrefix(name, "character("):
@@ -645,7 +656,11 @@ func normalizeTypeName(name string) string {
 // fractional precision the generic diff compares through DecimalSize.
 func isTimeTypeName(name string) bool {
 	name = strings.ToLower(name)
-	return strings.HasPrefix(name, "timestamp") || strings.HasPrefix(name, "time ")
+	return strings.HasPrefix(name, "timestamp") ||
+		strings.HasPrefix(name, "timetz") ||
+		strings.HasPrefix(name, "time(") ||
+		strings.HasPrefix(name, "time ") ||
+		name == "time"
 }
 
 // isNumericTypeName reports whether the live type carries a decimal precision.
@@ -676,10 +691,4 @@ func contains(values []string, name string) bool {
 		}
 	}
 	return false
-}
-
-// quoteLiteral renders an SQL string literal for statements that cannot take a
-// bind parameter, such as COMMENT ON COLUMN.
-func quoteLiteral(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
 }

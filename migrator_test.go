@@ -113,6 +113,11 @@ func TestNormalizeTypeName(t *testing.T) {
 		{in: "timestamp with time zone", want: "timestamptz"},
 		{in: "timestamp(6) without time zone", want: "timestamp(6)"},
 		{in: "timestamp without time zone", want: "timestamp"},
+		{in: "time with time zone", want: "timetz"},
+		{in: "time(6) with time zone", want: "timetz(6)"},
+		{in: "time without time zone", want: "time"},
+		{in: "time(6) without time zone", want: "time(6)"},
+		{in: "timetz", want: "timetz"},
 		{in: "BYTEA", want: "bytea"},
 		{in: "  text  ", want: "text"},
 	}
@@ -124,19 +129,48 @@ func TestNormalizeTypeName(t *testing.T) {
 	}
 }
 
-func TestQuoteLiteral(t *testing.T) {
-	cases := []struct {
-		in   string
-		want string
-	}{
-		{in: "plain", want: "'plain'"},
-		{in: "it's", want: "'it''s'"},
-		{in: "", want: "''"},
-	}
-	for _, testCase := range cases {
-		if got := quoteLiteral(testCase.in); got != testCase.want {
-			t.Fatalf("quoteLiteral(%q) = %q, want %q", testCase.in, got, testCase.want)
+func TestIsTimeTypeName(t *testing.T) {
+	for _, name := range []string{
+		"timestamp", "timestamp(6) with time zone", "time", "time(6)",
+		"time with time zone", "time(6) without time zone", "timetz", "timetz(6)",
+	} {
+		if !isTimeTypeName(name) {
+			t.Fatalf("isTimeTypeName(%q) = false, want true", name)
 		}
+	}
+	for _, name := range []string{"bigint", "numeric", "time_zone", "date"} {
+		if isTimeTypeName(name) {
+			t.Fatalf("isTimeTypeName(%q) = true, want false", name)
+		}
+	}
+}
+
+// escapedCommentModel carries a comment with a quote and a backslash, so the
+// emitted literal must use the driver's E-string quoting.
+type escapedCommentModel struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Note string `gorm:"comment:it's a \\ path"`
+}
+
+func (escapedCommentModel) TableName() string { return "og_escaped_comments" }
+
+func TestCommentLiteralUsesDriverQuoting(t *testing.T) {
+	if got := requireSchema(t, &escapedCommentModel{}).LookUpField("Note").Comment; got != `it's a \ path` {
+		t.Fatalf("schema comment = %q", got)
+	}
+	db, _, pool := openStubDB(t, "", "")
+	if err := db.Migrator().CreateTable(&escapedCommentModel{}); err != nil {
+		t.Fatalf("CreateTable: %v", err)
+	}
+	var found bool
+	for _, statement := range pool.statements() {
+		if strings.Contains(statement,
+			`COMMENT ON COLUMN "og_escaped_comments"."note" IS E'it''s a \\ path'`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the comment literal was not escaped by the driver: %v", pool.statements())
 	}
 }
 
@@ -171,10 +205,10 @@ func TestCreateTableEmitsCommentsAndSerialKey(t *testing.T) {
 
 	var dataComment, noteComment bool
 	for _, statement := range statements {
-		if strings.Contains(statement, `COMMENT ON COLUMN "og_users"."data" IS 'raw payload'`) {
+		if strings.Contains(statement, `COMMENT ON COLUMN "og_users"."data" IS E'raw payload'`) {
 			dataComment = true
 		}
-		if strings.Contains(statement, `COMMENT ON COLUMN "og_users"."note" IS 'user note'`) {
+		if strings.Contains(statement, `COMMENT ON COLUMN "og_users"."note" IS E'user note'`) {
 			noteComment = true
 		}
 		if strings.Contains(statement, "COMMENT") && !strings.Contains(statement, "'") {

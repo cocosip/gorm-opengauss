@@ -11,31 +11,38 @@ import (
 	"gorm.io/gorm/schema"
 )
 
-// QuoteTo implements gorm.Dialector. Every dotted segment is double quoted and
-// embedded quotes are doubled. A segment that is already quoted in a form the
-// driver accepts is preserved, so caller-written SQL is not quoted twice.
-// Identifiers are never upper-cased: GORM's naming strategy produces lower-case
-// snake_case, and quoting makes the name exact.
+// QuoteTo implements gorm.Dialector. Every dotted segment is quoted and
+// embedded quotes are doubled. A B-compatibility database reads a double-quoted
+// token as a string literal, so that mode uses backticks; every other mode uses
+// double quotes. A segment that is already quoted in a form the driver accepts
+// is preserved, so caller-written SQL is not quoted twice. Identifiers are never
+// upper-cased: GORM's naming strategy produces lower-case snake_case, and
+// quoting makes the name exact.
 func (d *Dialector) QuoteTo(writer clause.Writer, str string) {
 	if str == "" {
 		return
+	}
+	quote := byte('"')
+	if d.Config != nil && d.Config.compat == compatMySQL {
+		quote = '`'
 	}
 	for i, part := range strings.Split(str, ".") {
 		if i > 0 {
 			_ = writer.WriteByte('.')
 		}
-		writeIdentifier(writer, part)
+		writeIdentifier(writer, part, quote)
 	}
 }
 
-func writeIdentifier(writer clause.Writer, part string) {
+func writeIdentifier(writer clause.Writer, part string, quote byte) {
 	if part == "" || part == "*" || isQuotedIdentifier(part) {
 		_, _ = writer.WriteString(part)
 		return
 	}
-	_ = writer.WriteByte('"')
-	_, _ = writer.WriteString(strings.ReplaceAll(part, `"`, `""`))
-	_ = writer.WriteByte('"')
+	quoted := string(quote)
+	_ = writer.WriteByte(quote)
+	_, _ = writer.WriteString(strings.ReplaceAll(part, quoted, quoted+quoted))
+	_ = writer.WriteByte(quote)
 }
 
 // isQuotedIdentifier reports whether the segment is already quoted.

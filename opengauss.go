@@ -26,6 +26,8 @@ const defaultIdentifierLength = 63
 // SQL; every other mode accepts the PostgreSQL dialect this package emits.
 const (
 	compatMySQL = "B"
+	compatC     = "C"
+	compatD     = "D"
 )
 
 // Config configures the dialector. Exactly one of DSN and Conn must be set.
@@ -146,10 +148,15 @@ func (d *Dialector) Initialize(db *gorm.DB) error {
 		DeleteClauses: []string{"DELETE", "FROM", "WHERE"},
 	})
 
-	if d.Config.compat == compatMySQL {
-		// MySQL compatibility syntax differs, so replace GORM's PostgreSQL
-		// builder for that mode only (upsert.go).
+	switch d.Config.compat {
+	case compatMySQL:
+		// B rejects INSERT ... ON CONFLICT and also rejects RETURNING on the
+		// MySQL upsert form (upsert.go).
 		db.ClauseBuilders["ON CONFLICT"] = buildOnConflictMySQL
+	case compatC, compatD:
+		// C and D reject INSERT ... ON CONFLICT too, but accept RETURNING on
+		// ON DUPLICATE KEY UPDATE, so keep the RETURNING clause there.
+		db.ClauseBuilders["ON CONFLICT"] = buildOnConflictMySQLKeepReturning
 	}
 
 	// Attached last: on failure above, db.ConnPool stays nil, so gorm.Open

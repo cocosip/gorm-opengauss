@@ -3,6 +3,9 @@ package opengauss
 import (
 	"testing"
 	"time"
+
+	obdriver "github.com/cocosip/go-opengauss"
+	"github.com/cocosip/go-opengauss/hstore"
 )
 
 // dataTypes exercises every branch of DataTypeOf.
@@ -21,6 +24,7 @@ type dataTypes struct {
 	Amount    float64
 	Exact     float64 `gorm:"precision:12;scale:4"`
 	ExactSize float64 `gorm:"precision:10"`
+	ExactNeg  float64 `gorm:"precision:10;scale:-2"`
 	Sized     string  `gorm:"size:50"`
 	Unlimited string
 	Flag      bool
@@ -53,6 +57,7 @@ func TestDataTypeOf(t *testing.T) {
 		{"Amount", "double precision"},
 		{"Exact", "numeric(12,4)"},
 		{"ExactSize", "numeric(10)"},
+		{"ExactNeg", "numeric(10,-2)"},
 		{"Sized", "varchar(50)"},
 		{"Unlimited", "text"},
 		{"Flag", "boolean"},
@@ -70,6 +75,30 @@ func TestDataTypeOf(t *testing.T) {
 		}
 		if got := dialector.DataTypeOf(field); got != testCase.want {
 			t.Fatalf("DataTypeOf(%s) = %q, want %q", testCase.field, got, testCase.want)
+		}
+	}
+}
+
+// driverValueTypes uses the value types added by driver v0.2.0. NullTime maps
+// through its time.Time field; Hstore needs the same explicit type tag as an
+// array because GORM assigns no column type to a map.
+type driverValueTypes struct {
+	ID    uint64 `gorm:"primaryKey"`
+	At    obdriver.NullTime
+	Attrs hstore.Hstore `gorm:"type:hstore"`
+}
+
+func TestDataTypeOfDriverValueTypes(t *testing.T) {
+	dialector := &Dialector{Config: &Config{}}
+	parsed := requireSchema(t, &driverValueTypes{})
+
+	cases := map[string]string{
+		"At":    "timestamptz(6)",
+		"Attrs": "hstore",
+	}
+	for field, want := range cases {
+		if got := dialector.DataTypeOf(parsed.LookUpField(field)); got != want {
+			t.Fatalf("DataTypeOf(%s) = %q, want %q", field, got, want)
 		}
 	}
 }

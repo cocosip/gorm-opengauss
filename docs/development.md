@@ -3,15 +3,15 @@
 This document defines the development tasks derived from [design.md](design.md). The **Status** column
 tracks progress directly; this file is the single source of truth for "what is done".
 
-**Current progress: 21 / 28 completed, 1 in progress, 6 not started, 0 blocked. Next: the live re-run on
-driver v0.1.3 (G24) and the M2 matrix (G30, G31, G33), which needs 6.x/5.x servers and the A/C/PG/D
-databases, then the remaining M3 tasks (G51, G52).**
+**Current progress: 26 / 28 completed, 1 in progress, 1 not started, 0 blocked. Next: G30 and G33 need
+openGauss 6.x/5.x servers; the 7.0.0 PG/A/B/C/D matrix, acceptance runner and compatibility document are
+complete.**
 
 The package is implemented and verified: `dialect.go`, `datatype.go`, `bytea.go`, `upsert.go`,
 `error_translator.go`, `migrator.go`, `version.go`, `opengauss.go` and `options.go`, plus an offline suite
 and the live integration suite in `tests/integration`. Offline verification (`go build`, `go vet`,
-`go test`, `gofmt`, `go mod tidy -diff`, `golangci-lint --build-tags=integration`) is clean: 78 top-level
-offline tests and 95.2% statement coverage.
+`go test`, `gofmt`, `go mod tidy -diff`, `golangci-lint --build-tags=integration`) is clean: 88 top-level
+offline tests and 95.0% root-package statement coverage.
 
 **Recorded live run (M1 acceptance):** openGauss **7.0.0 build 2397a86f**, database `risdb`,
 `datcompatibility = B`, driver `github.com/cocosip/go-opengauss` **v0.1.2**, `gorm.io/gorm` **v1.31.2**,
@@ -24,12 +24,30 @@ can return a value (the standard `ON CONFLICT … RETURNING` spelling fails with
 is a boolean there while `<->`, `<#>`, `l2_distance`, `cosine_distance`, `inner_product` and
 `vector_negative_inner_product` are the verified alternatives.
 
-The current dependency is the published `github.com/cocosip/go-opengauss` **v0.1.3** (no `replace`); the
-recorded run above was taken on **v0.1.2**. v0.1.3 changes the `[]byte` parameter to a bytea value, adds
-`NewConnectorFromConfig` and the array values, and keeps the offline suite, `go build`, `go vet` and lint
-green; its live re-run is **G24**. `gorm.io/gorm` stays **v1.31.2**. Only the M1 target (openGauss 7.x) is
-in scope for the first usable release; 6.x/5.x and the remaining compatibility modes are M2 acceptance
-items.
+The current dependency is the published `github.com/cocosip/go-opengauss` **v0.2.0** (no `replace`); the
+recorded run above was taken on **v0.1.2**. v0.2.0 adds structured `Logger`/`NoticeHandler`/
+`PreparedBinaryResults`, `DetectCapabilities`, `hstore.Hstore`, `NullTime`, timestamp helpers, logical
+replication helpers, quote helpers and B-mode identifier quoting in `CopyIn`/`Listener`. The offline
+suite, `go build`, `go vet`, `go mod tidy -diff` and lint are green against it; its live run is recorded
+above (G24). `gorm.io/gorm` stays **v1.31.2**. Only the M1 target (openGauss 7.x) is in scope for the first
+usable release; 6.x/5.x and the remaining compatibility modes are M2 acceptance items.
+
+**Recorded live run (driver v0.2.0, 2026-12-15):** openGauss **7.0.0 build 2397a86f**, driver
+**v0.2.0**, GORM **v1.31.2**, `sslmode=require`, 29 integration tests run as **SYSADMIN (`ogadmin`)**:
+
+- `appdb` (PG): 27 pass, 0 fail, 2 skip (B-only boundary; listener while thread pooling is on).
+- `appdb_a` (A): 27 pass, 0 fail, 2 skip (same).
+- `appdb_b` (B): 28 pass, 1 skip (listener while thread pooling is on).
+- `appdb_c` (C): 27 pass, 0 fail, 2 skip (B-only boundary; listener).
+- `appdb_d` (D): 27 pass, 0 fail, 2 skip (B-only boundary; listener).
+
+`appdb_c` and `appdb_d` were created on the same 7.0.0 instance with `DBCOMPATIBILITY 'C'` and `'D'`.
+The listener case passed separately in all five databases with `enable_thread_pool=off`; the setting was
+restored to `on` afterwards. Logical replication passed as SYSADMIN in all five. The B-mode suite passed
+with backtick-quoted GORM SQL, while PG/A/C/D used double quotes. B/C/D upserts used the MySQL form,
+`DoNothing` honored the C/D key restriction, and C/D generated-key readback passed; hstore, `NullTime`,
+prepared binary results, capability discovery, COPY, multi-search, arrays and `[]byte` all passed in the
+five modes.
 
 **Maintenance rules**:
 
@@ -64,7 +82,7 @@ items.
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G01 | Initialize module | `go.mod` with module `github.com/cocosip/gorm-opengauss` and `go 1.26.0`, `doc.go` with the package comment stating the supported scope, and the dependency pins (`gorm.io/gorm@v1.31.2`, `github.com/cocosip/go-opengauss@v0.1.3`, both remote, no `replace`) with a committed `go.sum` | — | `go build ./...`, `go vet ./...` and `go mod tidy -diff` pass | ✅ |
+| G01 | Initialize module | `go.mod` with module `github.com/cocosip/gorm-opengauss` and `go 1.26.0`, `doc.go` with the package comment stating the supported scope, and the dependency pins (`gorm.io/gorm@v1.31.2`, `github.com/cocosip/go-opengauss@v0.2.0`, both remote, no `replace`) with a committed `go.sum` | — | `go build ./...`, `go vet ./...` and `go mod tidy -diff` pass | ✅ |
 | G02 | README skeleton | Purpose, development status warning, requirements table, intended `gorm.Open` usage matching design.md §3, `sslmode` default warning (design.md §1.1, R11), documentation index, license pointer | — | Review passes; every statement matches design.md and marks unverified scope as planned | ✅ |
 | G03 | CI/CD skeleton | `.github/workflows/ci.yml` (test matrix Ubuntu/Windows/macOS, `CGO_ENABLED=0`, Ubuntu-only `go mod verify`/`go build`/integration compile/race+coverage upload, lint job with `gofmt -l`, `go mod tidy -diff`, `actionlint`, `golangci-lint --build-tags=integration`), `codeql.yml` (`build-mode: manual`, weekly cron), `release.yml` (tag `v*`, tests, build, changelog, release), `dependabot.yml` (weekly, grouped) | — | Files match design.md §12 and parse as YAML; `actionlint` v1.7.12 reports no error. The `go build`/`go test`/`golangci-lint` steps can only pass once G01 lands the first package | ✅ |
 | G04 | Lint and repository hygiene | `.golangci.yml` (`version: "2"`, 10m timeout, the eleven linters of design.md §12, `_test.go` exclusions for `goconst`/`unparam`), `.gitignore` (build output, coverage, IDE/OS, agent session dirs, `gorm-ogtest-report.json`, `tests/acceptance/*.local.json`, `tests/integration/*.local.env`), `.gitattributes` (`* text=auto eol=lf` plus explicit LF for the metadata files) | — | Config files parse as YAML; `git check-attr` reports `text: set` and `eol: lf` for tracked text files. The first real lint run is part of G21, because golangci-lint needs at least one package | ✅ |
@@ -87,11 +105,11 @@ items.
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G13 | `QuoteTo` | Double quotes, `""` escaping, dotted segments quoted individually, already-quoted segment passthrough (`"x"`, `` `x` ``, `[x]`), never uppercased (design.md §5.1) | G10 | Unit tests including empty input, embedded quotes, `schema.table.column`, and MySQL-style quoted input | ✅ |
+| G13 | `QuoteTo` | Double quotes in PG/A/C/D and backticks in B, escaped quote characters, dotted segments quoted individually, already-quoted segment passthrough (`"x"`, `` `x` ``, `[x]`), never uppercased (design.md §5.1) | G10 | Unit tests including empty input, embedded quotes, `schema.table.column`, B-mode backticks, and MySQL-style quoted input | ✅ |
 | G14 | `BindVarTo`, `DefaultValueOf`, `Explain` | `$n` from `len(stmt.Vars)`; `DEFAULT`; `logger.ExplainSQL` with the `\$\d+` numeric-placeholder regexp (design.md §5.2–§5.3) | G10 | Unit tests: monotonic `$1…$N` across mixed `AddVar` arguments, rendered `Explain` output contains values and no `$n`, `DEFAULT` expression | ✅ |
 | G15 | `DataTypeOf` | Every row of design.md §6.1, including `numeric(20,0)` for `uint64`, `bigserial` for an auto-increment `uint64`, `real`/`double precision` instead of bare `numeric`, string sizing precedence (`Size` → `DefaultStringSize` → `text`), `timestamptz(p)` with precision 6 default and the disable switch, `bytea`, custom tags verbatim | G10 | Table-driven unit tests for every row plus sizing precedence and precision on/off/default; parsed-model check that `AutoMigrate` uses the same strings | ✅ |
 | G16 | `Bytea` value type | `bytea.go`: `Value()` emits `\x`-hex text (empty slice stays an empty slice, not NULL); `Scan` accepts `\x` hex, escape text and `[]byte`; invalid input returns an error instead of silent truncation (design.md §6.2, R1). Optional since driver v0.1.3, which binds a plain `[]byte` as a bytea value | G10, G15 | Unit tests: round trip of NUL, `0xff` and ASCII payloads, empty value, NULL scan, malformed hex rejected; a model using `Bytea` binds through GORM without a `[]byte` parameter | ✅ |
-| G17 | Clause builders and upsert verification | Register no `LIMIT`/`FOR` builder; prove GORM's defaults emit PostgreSQL syntax for insert/select/pagination/locking; keep the standard `ON CONFLICT` builder for every mode except B, where the MySQL form is installed (design.md §5.4, §5.6) | G11, G14 | DryRun snapshots: `LIMIT`/`OFFSET` variants, `FOR UPDATE`/`FOR SHARE`, upsert with `Columns`+`UpdateAll`, `DoNothing`, and a fail-closed `OnConstraint`; live pagination, locking and both upsert forms | ✅ |
+| G17 | Clause builders and upsert verification | Register no `LIMIT`/`FOR` builder; prove GORM's defaults emit PostgreSQL syntax for insert/select/pagination/locking; keep the standard `ON CONFLICT` builder for PG/A and install the MySQL form for B/C/D (design.md §5.4, §5.6) | G11, G14 | DryRun snapshots: `LIMIT`/`OFFSET` variants, `FOR UPDATE`/`FOR SHARE`/`FOR KEY SHARE`/`SKIP LOCKED`, upsert with `Columns`+`UpdateAll`, `DoNothing`, and a fail-closed `OnConstraint`; live pagination, locking and both upsert forms in all five modes | ✅ |
 | G18 | Create, `RETURNING` and generated keys | Verify the `RETURNING` path end to end: single create, batch create, `Save(&slice)`, association key propagation, input order preserved; no `LastInsertId`, no `MAX(id)`, no replay; update/delete keep GORM's default clauses (design.md §5.5, R3) | G11, G15 | Offline snapshot of `INSERT … RETURNING` and its scan target; live key population covered by G22 (single, batch, association propagation, input order); the B-mode upsert cannot return generated values, recorded in R15 and covered by a live `Save` test | ✅ |
 
 ### 3.3 Migrator and error translation
@@ -105,10 +123,10 @@ items.
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G21 | Offline suite | 78 top-level unit and DryRun tests for G10–G20 using only real configuration paths (external `Conn` with `SkipInitializeWithVersion`, recording pool, a scripted `database/sql` driver that answers the catalog queries and records every statement, scripted catalog rows); the Migrator's catalog queries and DDL helpers are asserted offline; failure paths through `gorm.Open`; `WithConn` borrow/reuse/refusal/cancellation; no test requires a database (design.md §11.1–§11.3) | G10–G20 | `go test ./... -count=1` passes with no DSN set (95.2% statement coverage); `golangci-lint run --build-tags=integration ./...` reports zero issues | ✅ |
-| G22 | Integration suite and live acceptance | Build tag `integration`, `OPENGAUSS_DSN`: CRUD, associations, transactions/savepoints, `AutoMigrate` twice, generated keys (single/batch/`Save`), upsert update and do-nothing, pagination, locking, type round trips (`uint64` boundary, `Bytea` with NUL and `0xff`, `[]byte` without `Bytea`, `bigint[]`/`text[]`, `numeric` into `float64`/`string`, `jsonb`, `vector` text), error translation; functions named `TestOpenGauss…` | G11–G20 | **Live run recorded**: server build, database compatibility mode, driver and GORM versions, pass/fail/skip counts. CI compiles the suite only; a missing DSN is a skip, not a pass. Live run recorded: 15 tests, all pass, including the `vector` text round trip, the `<=>`/`<->` B-mode boundary and the upsert-versus-`RETURNING` boundary in both spellings. A `Save(&slice)` of new rows cannot read keys back in B mode (R15). Two driver-v0.1.3 tests (`[]byte` without `Bytea`, arrays) compile and are pending the live run in G24 | ✅ |
-| G23 | Usage documentation | README: DSN and `sslmode` default, version probe and `SkipInitializeWithVersion`, identifier case and the 63-byte limit, `bytea` with or without `Bytea`, text-valued decimals/JSON/vectors, array columns, the `?`/JSONB-operator workaround, upsert and B-mode boundaries, external pool and structured-config prerequisites, `WithConn`, `TranslateError`, no `LastInsertId` | G21, G22 | Review passes; every claim backed by a passing test or a recorded acceptance run | ✅ |
-| G24 | Driver v0.1.3 re-acceptance | Re-run the whole live suite on driver v0.1.3 and record it: the `[]byte`→bytea change, the new array tests, the stricter `AutoMigrate` idempotence assertion (no repeated `COMMENT ON COLUMN`), plus the existing 15 cases; confirm `go.sum` and the README claim match | G22 | A recorded run on v0.1.3 with build, `datcompatibility`, pass/fail/skip counts; every new test passes or the claim is removed | ☐ |
+| G21 | Offline suite | 88 top-level unit and DryRun tests for G10–G20 using only real configuration paths (external `Conn` with `SkipInitializeWithVersion`, recording pool, a scripted `database/sql` driver that answers the catalog queries and records every statement, scripted catalog rows, structured driver config); the Migrator's catalog queries and DDL helpers are asserted offline; failure paths through `gorm.Open`; `WithConn` borrow/reuse/refusal/cancellation; no test requires a database (design.md §11.1–§11.3) | G10–G20 | `go test ./... -count=1` passes with no DSN set (95.0% root-package statement coverage); `golangci-lint run --build-tags=integration ./...` reports zero issues | ✅ |
+| G22 | Integration suite and live acceptance | Build tag `integration`, `OPENGAUSS_DSN`: CRUD, associations, transactions/savepoints, `AutoMigrate` twice, generated keys (single/batch/`Save`), upsert update and do-nothing, pagination, locking, type round trips (`uint64` boundary, `Bytea` with NUL and `0xff`, `[]byte` without `Bytea`, `bigint[]`/`text[]`, `numeric` into `float64`/`string`, `jsonb`, `vector` text), error translation, plus the driver-v0.2.0 hstore, `NullTime`, prepared binary results, capability and logical-replication cases, quoted identifiers and the extension bridge cases; functions named `TestOpenGauss…` | G11–G20 | **Live run recorded**: server build, database compatibility mode, driver and GORM versions, pass/fail/skip counts. CI compiles the suite only; a missing DSN is a skip, not a pass. The suite has 29 integration tests; all five 7.0.0 compatibility modes passed in the G24 run as SYSADMIN, including logical replication and the separate listener run with thread pooling off. A `Save(&slice)` of new rows cannot read keys back in B mode (R15) | ✅ |
+| G23 | Usage documentation | README: DSN and `sslmode` default, version probe and `SkipInitializeWithVersion`, identifier case and the 63-byte limit, `bytea` with or without `Bytea`, text-valued decimals/JSON/vectors, array columns, the `?`/JSONB-operator workaround, upsert and B-mode boundaries, external pool and structured-config prerequisites (`Logger`, `NoticeHandler`, `PreparedBinaryResults`), `WithConn`, `hstore`/`NullTime`/infinity values, logical replication, `TranslateError`, no `LastInsertId` | G21, G22 | Review passes; every claim backed by a passing test or a recorded acceptance run | ✅ |
+| G24 | Driver v0.2.0 re-acceptance | Re-run the whole live suite on driver v0.2.0 and record it: the v0.1.3 `[]byte`→bytea change, the array tests, the stricter `AutoMigrate` idempotence assertion (no repeated `COMMENT ON COLUMN`), plus the existing cases and the v0.2.0 hstore, `NullTime`, prepared-binary, capability, logical-replication and quoted-identifier cases; confirm `go.sum` and the README claims match | G22 | Recorded 2026-12-15 on 7.0.0 build 2397a86f as SYSADMIN in PG/A/B/C/D: 27 pass/2 skip, 27/2, 28/1, 27/2, 27/2; listener passed separately in all five with thread pooling off | ✅ |
 
 ---
 
@@ -116,10 +134,10 @@ items.
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G30 | Server version matrix | Run the whole M1 acceptance suite against openGauss 7.x, 6.x and 5.x (`OPENGAUSS_LEGACY_DSN`); record which SQL forms each build accepts, including `ON CONFLICT`, `CREATE INDEX IF NOT EXISTS`, `ALTER TABLE … ADD COLUMN IF NOT EXISTS`, `serial`, `timestamptz` and `FOR KEY SHARE` | G22 | Each build has a recorded row (build, pass/fail/skip); every rejected form is either replaced by a verified spelling or gets an explicit error | ☐ |
-| G31 | Database compatibility-mode matrix | Repeat the DDL/DML acceptance in A, B, C, PG and D databases (`OPENGAUSS_BCOMPAT_DSN` for B); document A-mode empty-string-as-NULL, B-mode bare-`numeric` rounding and the B-mode `ON CONFLICT` rejection (design.md §6.2, R8) | G22, G30 | Matrix recorded per mode; documented boundaries match observed behavior; no emulation is claimed in place of server semantics | ☐ |
-| G32 | Upsert fallback | Promoted into M1 after the live run proved a B database rejects `ON CONFLICT` with SQLSTATE `0A000`: the dialect now installs a B-only builder that emits `ON DUPLICATE KEY UPDATE`, maps `excluded.x` to `VALUES(x)`, renders `DO NOTHING` as a self-assignment, drops `RETURNING` (server rejection, R15), and fails closed for `Where`/`TargetWhere`/`OnConstraint` (`errUpsertUnsupported`). Every other mode keeps the standard builder | G17 | DryRun snapshots for both forms, a fail-closed case, and live insert/update/idempotent-rerun cases on the B database. Remaining for M2: confirm A/C/PG/D databases still accept `ON CONFLICT` | ✅ |
-| G33 | AutoMigrate hardening | Re-verify sequences (`serial` defaults), index DDL forms, comment DDL and `ALTER COLUMN … TYPE … USING` on every target; add the feature flags (`DontSupportRenameIndex`, `DontSupportRenameColumn`, …) only for forms proven rejected; re-run the double-`AutoMigrate` test per target | G19, G30, G31 | Two consecutive `AutoMigrate` runs emit no `ALTER` on every claimed target; rejected forms are flagged and tested | ☐ |
+| G30 | Server version matrix | Run the whole M1 acceptance suite against openGauss 7.x, 6.x and 5.x (`OPENGAUSS_LEGACY_DSN`); record which SQL forms each build accepts, including `ON CONFLICT`, `CREATE INDEX IF NOT EXISTS`, `ALTER TABLE … ADD COLUMN IF NOT EXISTS`, `serial`, `timestamptz` and `FOR KEY SHARE` | G22 | Each build has a recorded row (build, pass/fail/skip); every rejected form is either replaced by a verified spelling or gets an explicit error. 7.0.0 recorded; 6.x/5.x need servers | ☐ |
+| G31 | Database compatibility-mode matrix | Repeat the DDL/DML acceptance in A, B, C, PG and D databases (`OPENGAUSS_BCOMPAT_DSN` for B); document A-mode empty-string-as-NULL, B-mode bare-`numeric` rounding and the B/C/D `ON CONFLICT` rejection (design.md §6.2, R8) | G22, G30 | Matrix recorded per mode; documented boundaries match observed behavior; no emulation is claimed in place of server semantics. A/B/C/D/PG recorded on 7.0.0; `docs/compatibility.md` records the details | ✅ |
+| G32 | Upsert fallback | Promoted into M1 after the live run proved a B database rejects `ON CONFLICT` with SQLSTATE `0A000`: the dialect now installs a builder for B, C and D that emits `ON DUPLICATE KEY UPDATE`, maps `excluded.x` to `VALUES(x)`, renders `DO NOTHING` as a self-assignment (C/D use a non-key column), drops `RETURNING` only in B (R15), filters primary/unique columns from C/D `UpdateAll`, fails closed on explicit key updates in C/D, and fails closed for `Where`/`TargetWhere`/`OnConstraint` (`errUpsertUnsupported`). PG/A keep the standard builder | G17 | DryRun snapshots for both forms, a fail-closed case, and live insert/update/idempotent-rerun cases in all five 7.0.0 modes; PG/A standard `ON CONFLICT` passes and B/C/D fallback passes | ✅ |
+| G33 | AutoMigrate hardening | Re-verify sequences (`serial` defaults), index DDL forms, comment DDL and `ALTER COLUMN … TYPE … USING` on every target; add the feature flags (`DontSupportRenameIndex`, `DontSupportRenameColumn`, …) only for forms proven rejected; re-run the double-`AutoMigrate` test per target | G19, G30, G31 | Two consecutive `AutoMigrate` runs emit no `ALTER` on every claimed target; rejected forms are flagged and tested. PG/A/B/C/D on 7.0.0 recorded in G24; 6.x/5.x remain | ◐ |
 
 ---
 
@@ -127,9 +145,9 @@ items.
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G50 | Extension bridge | `options.go` `WithConn[T]`: reuse the current `*sql.Conn`, borrow from a plain pool and return it, reject transaction contexts; documented example for `DetectVectorTypes`, `COPY … TO STDOUT` through `QueryContext`, and the `CopyIn`-needs-a-`*sql.Tx` rule; `NewListener`/`ExecuteMultiSearch` stay documented driver calls (design.md §10). Implemented and unit-tested | G11 | Unit tests: borrow/return, reuse, transaction rejection, cancellation — done. Remaining: the documented calls run against a live server | ◐ |
-| G51 | Acceptance runner | `cmd/gorm-ogtest`: one binary, shared case list, per-target DSNs, JSON report with pass/fail/skip/not-applicable counts | G22, G30 | A report is produced for every configured target and its counts are recorded here | ☐ |
-| G52 | Compatibility matrix document | `docs/compatibility.md`: feature × server version × compatibility mode × validation status, including the upsert boundary, `Bytea`, text-valued types and extension transaction boundaries | G30, G31, G51 | Review passes; no unverified `✅` cell remains | ☐ |
+| G50 | Extension bridge | `options.go` `WithConn[T]`: reuse the current `*sql.Conn`, borrow from a plain pool and return it, reject transaction contexts; documented example for `DetectVectorTypes`, `DetectCapabilities`, `COPY … TO STDOUT` through `QueryContext`, and the `CopyIn`-needs-a-`*sql.Tx` rule; `NewListener`/`ExecuteMultiSearch`/logical-replication helpers stay documented driver calls (design.md §10). Implemented and unit-tested | G11 | Unit tests: borrow/return, reuse, transaction rejection, cancellation — done. `DetectCapabilities`, `DetectVectorTypes`, `CopyIn` via `db.Transaction`, COPY TO STDOUT, `ExecuteMultiSearch`, `NewListener` (thread pooling off), and logical replication all ran live in all five 7.0.0 modes | ✅ |
+| G51 | Acceptance runner | `cmd/gorm-ogtest`: one binary, shared case list, per-target DSNs, JSON report with pass/fail/skip/not-applicable counts | G22, G30 | Report recorded 2026-12-15: PG/A/C/D each 8 pass/1 not-applicable, B 9 pass/0; totals 41 pass, 0 fail, 0 skip, 4 not-applicable. The 6.x/5.x targets remain to be added when servers exist | ✅ |
+| G52 | Compatibility matrix document | `docs/compatibility.md`: feature × server version × compatibility mode × validation status, including the upsert boundary, `Bytea`, text-valued types and extension transaction boundaries | G30, G31, G51 | `docs/compatibility.md` records 7.0.0 PG/A/B/C/D; 6.x/5.x cells are explicitly unverified, no unverified `✅` remains | ✅ |
 
 ---
 
@@ -138,11 +156,11 @@ items.
 `✅` = implemented **and** verified live on that target · `◐` = implemented, live verification pending ·
 `☐` = not implemented · `—` = not applicable.
 
-The `7.x` and `B db` columns are the same recorded run: openGauss 7.0.0 build 2397a86f, database `risdb`,
-`datcompatibility = B`, driver v0.1.2, GORM v1.31.2, 15 integration tests all passing. The `6.x`/`5.x`
-columns are M2 targets (G30). A cell is only `✅` for the mode it was executed in; the standard
-`ON CONFLICT` form has **not** been observed on this server, because the database is a B database.
-The two `◐` rows were added for driver v0.1.3 and have not been executed against a server yet (G24).
+The `7.x` and `B db` columns are backed by the driver v0.2.0 run on openGauss 7.0.0 build 2397a86f,
+run as SYSADMIN: `appdb` (PG), `appdb_a` (A), `appdb_b` (B), `appdb_c` (C), `appdb_d` (D), GORM
+v1.31.2, 29 integration tests (27 pass/2 skip in PG/A/C/D, 28 pass/1 skip in B; listener passes
+separately in all five with thread pooling off). The `6.x`/`5.x` columns are M2 targets (G30). The
+detailed per-mode matrix is [compatibility.md](compatibility.md); this table is the task-level summary.
 
 | Feature | 7.x | 6.x | 5.x | B db | Task |
 | --- | --- | --- | --- | --- | --- |
@@ -153,23 +171,33 @@ The two `◐` rows were added for driver v0.1.3 and have not been executed again
 | Data types (`DataTypeOf`) | ✅ | ☐ | ☐ | ✅ | G15 |
 | `bytea` through `Bytea` | ✅ | ☐ | ☐ | ✅ | G16 |
 | Pagination (`LIMIT`/`OFFSET`) | ✅ | ☐ | ☐ | ✅ | G17 |
-| Row locking (`FOR UPDATE`/`FOR SHARE`) | ✅ | ☐ | ☐ | ✅ | G17 |
+| Row locking (`FOR UPDATE`/`FOR SHARE`/`FOR KEY SHARE`/`SKIP LOCKED`) | ✅ | ☐ | ☐ | ✅ | G17 |
 | Create + `RETURNING` (single) | ✅ | ☐ | ☐ | ✅ | G11, G18 |
 | Create + `RETURNING` (batch, input order) | ✅ | ☐ | ☐ | ✅ | G18 |
 | Association key propagation | ✅ | ☐ | ☐ | ✅ | G18 |
-| Upsert `DO UPDATE` (MySQL form in B) | ✅ | ☐ | ☐ | ✅ | G17, G32 |
-| Upsert `DO NOTHING` (MySQL form in B) | ✅ | ☐ | ☐ | ✅ | G17, G32 |
+| Upsert `DO UPDATE` (MySQL form in B/C/D) | ✅ | ☐ | ☐ | ✅ | G17, G32 |
+| Upsert `DO NOTHING` (MySQL form in B/C/D) | ✅ | ☐ | ☐ | ✅ | G17, G32 |
 | Savepoints | ✅ | ☐ | ☐ | ✅ | G11 |
 | `AutoMigrate` create | ✅ | ☐ | ☐ | ✅ | G19 |
 | `AutoMigrate` incremental, idempotent second run | ✅ | ☐ | ☐ | ✅ | G19, G33 |
 | Column comments (`COMMENT ON COLUMN`) | ✅ | ☐ | ☐ | ✅ | G19 |
-| Error translation (`23505`/`23503`/`23514`) | ✅ | ☐ | ☐ | ✅ | G20 |
+| Error translation `23505` (`ErrDuplicatedKey`) | ✅ | ☐ | ☐ | ✅ | G20 |
+| Error translation `23503`/`23514` (unit only) | ◐ | ◐ | ◐ | ◐ | G20 |
 | `uint64` boundary (`numeric(20,0)`) | ✅ | ☐ | ☐ | ✅ | G15, G22 |
 | Text-valued `numeric`/`jsonb` scans | ✅ | ☐ | ☐ | ✅ | G15, G22 |
 | `vector` text round trip | ✅ | ☐ | ☐ | ✅ | G15, G22 |
-| `[]byte` on `bytea` without `Bytea` | ◐ | ☐ | ☐ | ◐ | G24 |
-| Array columns (`bigint[]`/`text[]`) | ◐ | ☐ | ☐ | ◐ | G24 |
-| Empty string vs NULL (A-mode semantics) | — | — | — | ☐ | G31 |
+| `[]byte` on `bytea` without `Bytea` | ✅ | ☐ | ☐ | ✅ | G24 |
+| Array columns (`bigint[]`/`text[]`) | ✅ | ☐ | ☐ | ✅ | G24 |
+| `hstore` through `hstore.Hstore` | ✅ | ☐ | ☐ | ✅ | G24 |
+| `NullTime` round trip | ✅ | ☐ | ☐ | ✅ | G24 |
+| Prepared binary results with GORM `PrepareStmt` | ✅ | ☐ | ☐ | ✅ | G24 |
+| `WithConn` + `DetectCapabilities`/`DetectVectorTypes` | ✅ | ☐ | ☐ | ✅ | G24, G50 |
+| `CopyIn` via `db.Transaction`; `COPY … TO STDOUT` via `WithConn` | ✅ | ☐ | ☐ | ✅ | G50 |
+| `ExecuteMultiSearch` | ✅ | ☐ | ☐ | ✅ | G50 |
+| `NewListener` (verified with thread pooling off) | ✅ | ☐ | ☐ | ✅ | G50 |
+| Logical replication helpers through `db.DB()` | ✅ | ☐ | ☐ | ✅ | G24, G50 |
+| Mixed-case/reserved identifiers in GORM SQL | ✅ | ☐ | ☐ | ✅ | G24 |
+| Mode boundaries (A empty string, B bare `numeric`) | ✅ | ☐ | ☐ | ✅ | G31 |
 
 ---
 
@@ -190,18 +218,22 @@ golangci-lint run --build-tags=integration ./...
 Live acceptance (explicit, local):
 
 ```sh
-OPENGAUSS_DSN="host=127.0.0.1 port=5432 user=app password=secret dbname=app sslmode=disable" \
+OPENGAUSS_DSN="host=127.0.0.1 port=5432 user=sysadmin password=secret dbname=app sslmode=require" \
   go test -tags=integration ./tests/integration -run OpenGauss -count=1
 
-# M2 targets
-OPENGAUSS_LEGACY_DSN="..." go test -tags=integration ./tests/integration -run OpenGauss6 -count=1
-OPENGAUSS_BCOMPAT_DSN="..." go test -tags=integration ./tests/integration -run OpenGaussB -count=1
+# Acceptance runner: repeat -target for each database; JSON report is the output
+go run ./cmd/gorm-ogtest -out gorm-ogtest-report.json \
+  -target appdb="host=127.0.0.1 port=5432 user=sysadmin password=secret dbname=appdb sslmode=require" \
+  -target appdb_b="host=127.0.0.1 port=5432 user=sysadmin password=secret dbname=appdb_b sslmode=require"
+
+# When no -target is given the runner reads OPENGAUSS_DSN, OPENGAUSS_LEGACY_DSN,
+# OPENGAUSS_BCOMPAT_DSN, OPENGAUSS_CCOMPAT_DSN and OPENGAUSS_DCOMPAT_DSN.
 ```
 
 A skipped run (missing DSN) never counts as acceptance. A `-run` filter that matches nothing exits 0 with
 "no tests to run", so check the reported test count, not just the exit code. Record the server build, the
 database compatibility mode and the pass/fail/skip counts in the task row when completing an integration
-task.
+task. The listener test needs `enable_thread_pool=off`; restart the server, run it, then restore `on`.
 
 ---
 

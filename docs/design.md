@@ -7,7 +7,7 @@ See [development.md](development.md) for implementation and acceptance status.
 - Module path: `github.com/cocosip/gorm-opengauss`; package name: `opengauss`
 - Development baseline: `gorm.io/gorm` **v1.31.2** (current latest); v1.25+ is a compatibility target,
   and support claims require a completed version matrix
-- Driver baseline: `github.com/cocosip/go-opengauss` **v0.1.3** (remote module, no `replace`)
+- Driver baseline: `github.com/cocosip/go-opengauss` **v0.2.0** (remote module, no `replace`)
 - Go version: **1.26.0**, as required by the underlying driver
 - Server targets: openGauss 7.x first (M1), then 6.x and 5.x (M2); database compatibility modes
   A/B/C/PG/D are server semantics, not separate dialect profiles
@@ -16,7 +16,7 @@ See [development.md](development.md) for implementation and acceptance status.
 
 ## 1. Background and constraints
 
-### 1.1 What the driver provides (verified against go-opengauss v0.1.3)
+### 1.1 What the driver provides (verified against go-opengauss v0.2.0)
 
 | Capability | Details | Implications for GORM |
 | --- | --- | --- |
@@ -35,6 +35,10 @@ See [development.md](development.md) for implementation and acceptance status.
 | Column metadata | `DatabaseTypeName` reports internal names (`int8`, `float8`, `bool`, `bpchar`, `varchar`, `text`, `timestamptz`, `numeric`, `bytea`, `raw`, `blob`, `json`, `jsonb`, `nvarchar2`, `record`, `vector`/`halfvec`/`sparsevec`, and `elem[]` for arrays); `ColumnTypeLength` is reported only for `char`/`varchar`/`nvarchar2`/`bit`/`varbit`; `ColumnTypePrecisionScale` for `numeric`; **nullability is unknown** | The Migrator compares names through an alias view and must read nullability from the catalog, not from the driver (§7) |
 | Interfaces | `DriverContext`, `Connector`, `QueryerContext`, `ExecerContext`, `ConnPrepareContext`, `ConnBeginTx`, `Pinger`, rows column-type interfaces, `Validator`, `SessionResetter` | `PrepareStmt`, transactions and pool reuse work; an unusable session is discarded instead of returned |
 | Extensions | `CopyIn`/`CopyInWithOptions`, `COPY … TO STDOUT` through `QueryContext`, `NewListener`, `ExecuteMultiSearch`, `DetectVectorTypes`, `RegisterTLSConfig`, `RegisterGSSProvider` | Exposed through one pinned-connection helper instead of being hidden behind the `Dialector` interface (§10) |
+| Driver diagnostics | `Config.Logger *slog.Logger`, `Config.NoticeHandler`, `Config.PreparedBinaryResults` (prepared statements only), `DetectCapabilities` with per-session caching | Passed through the driver `Config` built into a `Conn`; the dialector adds no mirror fields (§3 D4). `PreparedBinaryResults` needs GORM `PrepareStmt: true` |
+| Additional values | `hstore.Hstore`, `NullTime`, `EnableInfinityTs`, `FormatTimestamp`, `ParseTimestamp`, `QuoteIdentifier`, `QuoteLiteral` | hstore needs `gorm:"type:hstore"`; `NullTime` maps through its `time.Time` field; timestamp helpers and quote helpers are caller-side. The dialector reuses `QuoteLiteral` for column comments |
+| Logical replication | `CreateLogicalSlot`, `DropLogicalSlot`, `ReadLogicalChanges`, `PeekLogicalChanges` (all take `*sql.DB`) | Called through `db.DB()`, not `WithConn`; they require `wal_level=logical` and replication rights |
+| B-mode identifiers | `CopyIn`/`Listener` probe `SHOW sql_compatibility` only when a name needs quoting and use backticks in B mode; `QuoteIdentifier` stays double-quoted | `QuoteTo` also uses backticks when the configured compatibility mode is B; the mixed-case/reserved-name live case passed in PG, A, B, C and D |
 | Transport | `sslmode` disable/allow/prefer/require/verify-ca/verify-full, inline certificates, encrypted keys, registered TLS configs, `target_session_attrs`, `connect_timeout` | The dialect inherits the driver's policy and performs no TLS work of its own |
 
 One driver fact shapes this dialect:
@@ -58,6 +62,9 @@ driver, but it is no longer required.
 6. A documented bridge for driver extensions that GORM cannot express.
 7. An optional `bytea` value type: the driver binds `[]byte` as bytea from v0.1.3, and the type keeps the
    nil/empty distinction explicit for callers who want it.
+8. Documentation and tests for the driver v0.2.0 additions: structured `Logger`/`NoticeHandler`/
+   `PreparedBinaryResults`, capability discovery, `hstore`, `NullTime`, infinity timestamps, logical
+   replication helpers, quote helpers and B-mode identifier quoting.
 
 ### 1.3 Non-goals
 
@@ -146,9 +153,10 @@ Rules:
    and missing credentials stay errors; the dialect adds no DSN keys and rewrites none.
 3. **The mode is read, not assumed.** A database's compatibility mode is a server property, so
    `Initialize` reads `datcompatibility` from `pg_database` (and `CompatibilityMode` can supply it instead).
-   Exactly one behavior depends on it: a B database rejects `INSERT … ON CONFLICT` and needs the MySQL upsert
-   form (§5.6), so the builder is installed there and nowhere else. Every other mode accepts the PostgreSQL
-   dialect this package emits. Mode-dependent semantics the dialect cannot emulate (A-mode
+   B, C and D reject `INSERT … ON CONFLICT` and need the MySQL upsert form (§5.6), so the builder is
+   installed for those three modes and nowhere else. B additionally rejects `RETURNING` on that statement,
+   while C and D accept it but reject assigning a primary or unique key column. PG and A accept the
+   PostgreSQL dialect this package emits. Mode-dependent semantics the dialect cannot emulate (A-mode
    empty-string-as-NULL, B-mode bare-`numeric` rounding) stay documented boundaries.
 4. **External `Conn`.** Never modified, wrapped or closed by the dialect. Because the driver cannot be
    asked for metadata through an arbitrary `gorm.ConnPool`, the caller must supply `ServerVersion` or
@@ -218,7 +226,7 @@ GORM v1.31.2 closes the pool it obtains through `db.DB()` when `Dialector.Initia
 | Aspect | Behavior |
 | --- | --- |
 | `Name()` | `"opengauss"` |
-| `QuoteTo` | Double quotes `"`, embedded `""`, dotted segments quoted individually, already-quoted segments pass through; identifiers are never uppercased |
+| `QuoteTo` | Double quotes in PG/A/C/D, backticks in B; embedded quote characters are doubled, dotted segments are quoted individually, already-quoted segments pass through; identifiers are never uppercased |
 | `BindVarTo` | `$n`, counters derived from `stmt.Vars` |
 | `DefaultValueOf` | `DEFAULT` |
 | `Explain` | `logger.ExplainSQL(sql, numericPlaceholder, '\'', vars...)` where `numericPlaceholder` matches `\$\d+` |
@@ -231,10 +239,16 @@ GORM v1.31.2 closes the pool it obtains through `db.DB()` when `Dialector.Initia
 
 ### 5.1 Identifiers
 
-`QuoteTo` wraps each dotted segment in `"`, doubles embedded quotes, and leaves a segment that is already
-quoted (`"x"`, `` `x` ``, `[x]`) untouched so a caller's explicit SQL is not double-quoted. Names are
-never uppercased: GORM's naming strategy produces lower-case snake_case, and quoting makes the name exact
-while openGauss folds unquoted identifiers to lower case anyway.
+`QuoteTo` wraps each dotted segment in `"` in the PostgreSQL-shaped modes and in backticks in a
+B-compatibility database, where a double-quoted token is a string literal. Embedded quote characters are
+doubled, and a segment already quoted (`"x"`, `` `x` ``, `[x]`) is left untouched so a caller's explicit
+SQL is not quoted twice. Names are never uppercased: GORM's naming strategy produces lower-case
+snake_case, and quoting makes the name exact while openGauss folds unquoted identifiers to lower case
+anyway.
+
+The driver's own `CopyIn` and `Listener` helpers follow the same B-mode rule independently (v0.2.0). A
+mixed-case table and a reserved column name are covered by the integration suite, which passed in PG, A
+and B.
 
 ### 5.2 Placeholders and `Explain`
 
@@ -294,7 +308,7 @@ GORM uses `RETURNING` when the dialect lists it in `CreateClauses`:
 - `Update`/`Delete` do **not** add `RETURNING` to their clause lists: this dialect exposes no
   `clause.Returning` contract for them, and adding it would change `RowsAffected` handling for no benefit.
   Enhancements are M3 at most.
-- **B-compatibility boundary (verified live on 7.0.0, build 2397a86f):** the server rejects `RETURNING`
+- **B-compatibility boundary (verified live on 7.0.0, build 2397a86f):** the B server rejects `RETURNING`
   on any upsert. It rewrites `INSERT … ON CONFLICT … DO UPDATE` into `INSERT … ON DUPLICATE KEY UPDATE`
   internally and then refuses the clause with SQLSTATE `0A000` — "RETURNING clause is not yet supported
   whithin INSERT ON DUPLICATE KEY UPDATE statement" — so the standard spelling fails exactly like the MySQL
@@ -306,31 +320,35 @@ GORM uses `RETURNING` when the dialect lists it in `CreateClauses`:
 ### 5.6 Upsert
 
 GORM's `ON CONFLICT` builder already emits PostgreSQL syntax, including `(columns)` targets,
-`TargetWhere`, `SET` assignments and `DO NOTHING`. That form is used in every mode except B.
+`TargetWhere`, `SET` assignments and `DO NOTHING`. That form is used in PG and A; B, C and D need the
+MySQL form.
 
-**B compatibility (verified live, 7.0.0 build 2397a86f, database `risdb`):** the server rejects
-`INSERT … ON CONFLICT` with SQLSTATE `0A000` ("INSERT ON CONFLICT is not supported in B_FORMAT") and
-accepts MySQL's `ON DUPLICATE KEY UPDATE` instead. `Initialize` therefore installs a replacement builder
-(`ClauseBuilders["ON CONFLICT"]`) when the database reports `datcompatibility = B`. The translation is
+**B/C/D compatibility (verified live, 7.0.0 build 2397a86f):** B, C and D reject
+`INSERT … ON CONFLICT` with SQLSTATE `0A000` (the message names `B_FORMAT`, `C_FORMAT` or `D_FORMAT`) and
+accept MySQL's `ON DUPLICATE KEY UPDATE` instead. `Initialize` therefore installs a replacement builder
+(`ClauseBuilders["ON CONFLICT"]`) when the database reports `B`, `C` or `D`. The translation is
 deliberately narrow, because a half-rewritten conflict clause is worse than a rejected one:
 
 - `Columns` (the conflict target) is accepted and ignored: `ON DUPLICATE KEY UPDATE` has no target, and the
   row is identified by the primary or unique key. This is the only silent acceptance, and it matches the
   MySQL statement's semantics rather than weakening them.
 - `excluded.<column>` becomes `VALUES(<column>)`.
-- `DoNothing` becomes a self-assignment of the primary key (`"id"="id"`), the MySQL form of a no-op.
+- `DoNothing` becomes a self-assignment: B uses the primary key (`"id"="id"`), while C and D assign the
+  first non-key column because they reject updating a key. A model with no non-key column fails closed.
   `INSERT IGNORE` cannot be produced from a clause builder because it changes the statement prefix.
 - `UpdateAll` (what `Save` uses) and `DoUpdates` map directly, including expressions and `clause.Expr`
-  values.
+  values. C and D reject assigning a primary or unique key column, so `UpdateAll` drops those columns;
+  an explicit `DoUpdates` assignment to one returns `errUpsertKeyUpdateUnsupported` instead of being
+  silently dropped.
 - `Where`, `TargetWhere` and `OnConstraint` have **no** MySQL equivalent, so the builder returns
   `errUpsertUnsupported` instead of dropping them. The statement is never sent.
-- `RETURNING` is dropped, because the server rejects the combination (§5.5). `Save` of rows that already
+- B drops `RETURNING`, because the server rejects the combination (§5.5). `Save` of rows that already
   carry their key is unaffected; an upsert that relies on a generated key leaves it unset. That is a
   server limitation, recorded in R15, not an emulation choice. Switching to the standard `ON CONFLICT`
   spelling does not help: the server rewrites it to the same statement before rejecting `RETURNING`, which
-  the live suite records for both spellings.
+  the live suite records for both spellings. C and D keep `RETURNING` and return the generated key.
 
-For every other mode the dialect registers no builder and **emits the statement and lets the server judge
+For PG and A the dialect registers no builder and **emits the statement and lets the server judge
 it** rather than gating on the version banner: a rejected upsert fails before any row is written, and the
 banner is a weak signal (`server_version` is a hard-coded `9.2.4`; forks such as MogDB report their own
 product).
@@ -446,6 +464,18 @@ for a slice kind, so the tag is required.
   `numeric`. The dialect therefore binds values untouched — `BindVarTo` used to perform that rewriting in
   v0.1.0 and no longer does — and the documented `uint64` → `numeric(20,0)` mapping is usable end to end
   (verified live with `18446744073709551615` on driver v0.1.2).
+- **`hstore` is a tag-only type.** The driver's `hstore.Hstore` implements `sql.Scanner` and
+   `driver.Valuer`; GORM assigns no column type to its map field, so a model declares
+   `gorm:"type:hstore"`. `AutoMigrate` never creates the extension; the test skips when it is absent.
+- **`NullTime` maps as a timestamp.** GORM infers `time.Time` from the value type's first field, so
+   `NullTime` emits `timestamptz(6)` and scans NULL as an invalid value. No dialect branch is needed.
+- **Infinity timestamps are opt-in.** Without `EnableInfinityTs` the driver returns `infinity`/
+   `-infinity` as text; with it, a `time.Time` field round-trips the configured sentinel values.
+- **`time`/`timetz` stay text-valued.** They are reachable with an explicit `type:` tag. The Migrator
+   normalizes `time with time zone` to `timetz` and `time without time zone` to `time`, so a repeated
+   `AutoMigrate` does not rewrite the column.
+- **A negative numeric scale is preserved.** A `precision`/`scale` tag with a negative scale emits
+   `numeric(p,-s)`, matching A-mode `numeric(10,-2)` metadata reported by driver v0.2.0.
 
 ---
 
@@ -554,7 +584,13 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
 
 - Documented examples instead of wrappers: `CopyIn`/`CopyInWithOptions` for bulk loads, `COPY … TO
   STDOUT` through `QueryContext`, `NewListener` for LISTEN/NOTIFY, `DetectServerVersion`/
-  `DetectVectorTypes` for per-session diagnostics, `ExecuteMultiSearch` for vector search.
+  `DetectVectorTypes`/`DetectCapabilities` for per-session diagnostics, `ExecuteMultiSearch` for vector
+  search.
+- The v0.2.0 logical-replication helpers (`CreateLogicalSlot`, `DropLogicalSlot`, `ReadLogicalChanges`,
+  `PeekLogicalChanges`) take a `*sql.DB`, so they are called through `db.DB()`, not `WithConn`. They are
+  not wrapped by the dialect.
+- `QuoteIdentifier`/`QuoteLiteral` are driver helpers; the Migrator uses `QuoteLiteral` for
+  `COMMENT ON COLUMN` so a comment containing a quote or backslash is a safe E-string.
 - Inside a transaction the caller passes the current `*sql.Tx`; borrowing a second connection would escape
   the transaction boundary. `WithConn` refuses that case rather than silently doing it.
 - A COPY statement, cursor or listener belongs to the connection or transaction that created it and must
@@ -592,6 +628,9 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
    locking, type round trips (`uint64` boundary, `Bytea` with NUL and `0xff`, `numeric` into `float64` and
    `string`, `jsonb`, `vector` text), and error translation. Functions are named `TestOpenGauss…` so
    `-run OpenGauss` selects them.
+   The v0.2.0 additions are integration cases too: `[]byte` without `Bytea`, arrays, `hstore`,
+   `NullTime`, prepared binary results with GORM `PrepareStmt`, `WithConn` capability discovery, logical
+   replication helpers through `db.DB()`, and a mixed-case/reserved-name table.
 5. **Live acceptance is explicit and local.** CI compiles the integration suite only
    (`go test -tags=integration ./... -run '^$'`). A missing DSN is a **skip**, never a pass; a `-run`
    filter that matches nothing exits 0 and is never acceptance. Each completed integration task records
@@ -647,17 +686,17 @@ Rules:
 | # | Risk/question | Mitigation |
 | --- | --- | --- |
 | R1 | **Resolved in driver v0.1.3:** a `[]byte` parameter is a `bytea` value in the `\x` hex form, so a plain `[]byte` field works | A live test pins the raw and UTF-8 round trips with no wrapper; `Bytea` stays available for code written against v0.1.2 and for the explicit nil/empty distinction (§6.2) |
-| R2 | `ON CONFLICT` is only documented from 7.0.0 LTS and is rejected in a B-mode database live | B databases get a verified `ON DUPLICATE KEY UPDATE` builder (§5.6) with a fail-closed path for shapes MySQL cannot express; every other mode emits the statement and surfaces the server SQLSTATE (a pre-DML failure); never gate on a banner that is best-effort |
+| R2 | `ON CONFLICT` is documented from 7.0.0 LTS and is rejected in B, C and D databases live | B/C/D databases get a verified `ON DUPLICATE KEY UPDATE` builder (§5.6) with a fail-closed path for shapes MySQL cannot express; PG and A emit the statement and surface the server SQLSTATE (a pre-DML failure); never gate on a banner that is best-effort |
 | R3 | No `LastInsertId` | `RETURNING` only; no `MAX(id)`, no replay, no switch that silently drops keys |
 | R4 | Driver metadata reports internal type names; the migrator would emit a spurious `ALTER` on every second `AutoMigrate` | Alias-normalized column view, primary keys skipped, and an integration test that runs `AutoMigrate` twice (§7) |
 | R5 | openGauss' PostgreSQL 9.2-era catalog may lack PG 10+ columns and syntax used by the PostgreSQL driver (`identity_increment`, `CREATE INDEX IF NOT EXISTS`) | Select only verified columns, detect serial through `nextval(...)`, verify each DDL form live, keep a fallback spelling per rejected form |
 | R6 | The driver reports unknown nullability | Read nullability from `information_schema.columns`; never infer it from driver metadata |
 | R7 | Exact decimals, JSON, UUID, arrays and vectors arrive as text | Document `string`/`Scanner`/`json.RawMessage` usage; test `float64`, `string` and `uint64` scan paths |
-| R8 | Database compatibility modes change server semantics (A: empty string is NULL; B: bare `numeric` rounds; B: `ON CONFLICT` rejected) | Treat modes as a server property: map Go floats to `real`/`double precision`, document the rest, and make each mode its own M2 acceptance target |
+| R8 | Database compatibility modes change server semantics (A: empty string is NULL; B: bare `numeric` rounds; B/C/D: `ON CONFLICT` rejected; B/C/D upsert key rules) | Treat modes as a server property: map Go floats to `real`/`double precision`, document the rest, and make each mode its own M2 acceptance target |
 | R9 | Identifier folding and the 63-byte limit | Always quote; install `IdentifierMaxLength: 63` when the caller supplied no naming strategy |
 | R10 | GORM closes `db.DB()` when `Initialize` fails | Attach the pool last, close only owned pools, test caller-pool usability through `gorm.Open` |
 | R11 | `sslmode` defaults to `prefer`; a plaintext-only listener fails to connect | Quick start always passes `sslmode`; README explains the default and the no-downgrade rule |
-| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`NewConnectorFromConfig`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion` (the surface this dialect touches), and re-run the whole matrix on every upgrade — v0.1.1 → v0.1.2 was re-verified live; v0.1.3 keeps `go build`, `go vet`, the offline suite and lint green, and its live re-run is tracked as G24 |
+| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`NewConnectorFromConfig`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion` and the v0.2.0 helpers this dialect documents, and re-run the whole matrix on every upgrade — v0.1.1 → v0.1.2 was re-verified live; v0.2.0 keeps `go build`, `go vet`, the offline suite and lint green, and its live re-run is tracked as G24 |
 | R13 | A lost `COMMIT` answer has an unknown outcome | Never retried; documented; error translation returns the driver error unchanged |
 | R14 | Users expect dolphin, CE, logical replication or oGRAC support | Named explicitly as non-goals (§1.3); no partial or guessed support |
 | R15 | A B-compatibility database rejects `RETURNING` on **any** upsert (SQLSTATE `0A000`, live for both `ON DUPLICATE KEY UPDATE` and `ON CONFLICT`, which the server rewrites internally) | The B-mode conflict builder drops `RETURNING` (§5.5); the dialect reads back no generated value for an upsert, `RowsAffected` stays correct, and `Save` of rows that carry their key is unaffected. There is no syntax-level workaround; §5.6 records the only two correct application patterns (write-then-read, update-then-insert). Reported upstream, not emulated |
@@ -673,6 +712,6 @@ Rules:
 | D1 | Module path and package name | `github.com/cocosip/gorm-opengauss`, package `opengauss`, matching the driver and the sibling projects |
 | D2 | License | MIT, matching `gorm-oceanbase`; the `LICENSE` file is task G06 |
 | D3 | Minimum Go version | `1.26.0`, the driver's baseline |
-| D4 | Structured driver configuration (`Config.DSNConfig`) | Not added as a dialector field: `NewConnectorFromConfig` (v0.1.3) builds a `Connector` from the driver's `Config`, so a caller who needs structured settings passes `sql.OpenDB(connector)` through `Conn`. The dialector keeps one input shape (`DSN` or `Conn`) instead of mirroring the driver's config surface |
-| D5 | Integration DSN variable names | `OPENGAUSS_DSN` (M1 target), `OPENGAUSS_LEGACY_DSN` (5.x/6.x) and `OPENGAUSS_BCOMPAT_DSN` (B database) from M2 |
+| D4 | Structured driver configuration (`Config.DSNConfig`) | Not added as a dialector field: `NewConnectorFromConfig` builds a `Connector` from the driver's `Config`, so a caller who needs structured settings — including v0.2.0 `Logger`, `NoticeHandler` and `PreparedBinaryResults` — passes `sql.OpenDB(connector)` through `Conn`. The dialector keeps one input shape (`DSN` or `Conn`) instead of mirroring the driver's config surface |
+| D5 | Integration DSN variable names | `OPENGAUSS_DSN` (M1 target); the acceptance runner also reads `OPENGAUSS_LEGACY_DSN` (5.x/6.x) and `OPENGAUSS_BCOMPAT_DSN`/`OPENGAUSS_CCOMPAT_DSN`/`OPENGAUSS_DCOMPAT_DSN` for the compatibility targets |
 | D6 | Auto-increment DDL | `serial` family in M1, re-decided in G32 only if live evidence forces it |

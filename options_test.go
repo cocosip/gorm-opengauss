@@ -5,9 +5,12 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 
+	obdriver "github.com/cocosip/go-opengauss"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
@@ -259,5 +262,41 @@ func TestWithConnHonorsACancelledContext(t *testing.T) {
 	}
 	if called {
 		t.Fatal("WithConn ran the callback with a cancelled context")
+	}
+}
+
+// TestStructuredDriverConfigReachesGorm proves the v0.2.0-only driver options
+// can be attached to a Config and passed through the Conn field without the
+// dialector mirroring them.
+func TestStructuredDriverConfigReachesGorm(t *testing.T) {
+	cfg, err := obdriver.ParseDSN(
+		"host=127.0.0.1 port=5432 user=app password=secret dbname=app sslmode=disable")
+	if err != nil {
+		t.Fatalf("ParseDSN: %v", err)
+	}
+	cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg.NoticeHandler = func(*obdriver.Error) {}
+	cfg.PreparedBinaryResults = true
+
+	connector, err := obdriver.NewConnectorFromConfig(*cfg)
+	if err != nil {
+		t.Fatalf("NewConnectorFromConfig: %v", err)
+	}
+	sqlDB := sql.OpenDB(connector)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	dialector := New(Config{
+		Conn:                      sqlDB,
+		SkipInitializeWithVersion: true,
+	}).(*Dialector)
+	db, err := gorm.Open(dialector, &gorm.Config{
+		Logger:               logger.Discard,
+		DisableAutomaticPing: true,
+	})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if db.ConnPool != sqlDB {
+		t.Fatalf("the structured pool did not reach GORM")
 	}
 }

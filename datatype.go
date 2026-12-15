@@ -85,7 +85,7 @@ func intTypeOf(field *schema.Field) string {
 // float64 maps to double precision instead.
 func floatTypeOf(field *schema.Field) string {
 	if field.Precision > 0 {
-		if field.Scale > 0 {
+		if field.Scale != 0 {
 			return fmt.Sprintf("numeric(%d,%d)", field.Precision, field.Scale)
 		}
 		return fmt.Sprintf("numeric(%d)", field.Precision)

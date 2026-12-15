@@ -4,13 +4,15 @@ An openGauss dialector for [GORM](https://gorm.io), built on
 [go-opengauss](https://github.com/cocosip/go-opengauss) (the `database/sql` driver for the native openGauss
 wire protocol).
 
-> **Status: M1 implemented.** 78 offline tests pass with no database (95.2% statement coverage), and a
-> 15-test live acceptance run passed on openGauss 7.0.0 (build 2397a86f) with `datcompatibility = B`,
-> driver v0.1.2 and GORM v1.31.2.
-> Two driver-v0.1.3 tests (`[]byte` on `bytea`, array columns) and a stricter `AutoMigrate` idempotence
-> assertion are in the suite and await a live re-run. The verification matrix in
-> [docs/development.md](docs/development.md) records exactly what has been executed against which target;
-> 6.x/5.x servers and the A/C/PG/D database modes are still M2 work.
+> **Status: M1 implemented on the driver v0.2.0 baseline.** 88 offline tests pass with no database
+> (95.0% root-package statement coverage). The 29-test live suite passed on openGauss 7.0.0 (build 2397a86f) with
+> driver v0.2.0 and GORM v1.31.2, run as `SYSADMIN` (`ogadmin`), in PG (`appdb`), A (`appdb_a`), B
+> (`appdb_b`), C (`appdb_c`) and D (`appdb_d`): 27 pass / 2 skip in PG, A, C and D, 28 pass / 1 skip in
+> B. The skips are the B-only boundary case on non-B modes and the listener case while the server's
+> thread pool is on; the listener case passes separately with the thread pool temporarily off. The
+> logical-replication case passed in all five databases. The verification matrix in
+> [docs/development.md](docs/development.md) and [docs/compatibility.md](docs/compatibility.md) record
+> exactly what was executed against which target; 6.x/5.x servers remain M2 work.
 
 ## Requirements
 
@@ -18,7 +20,7 @@ wire protocol).
 | --- | --- |
 | Go | module `go 1.26.0` |
 | GORM | `gorm.io/gorm` v1.31.2 |
-| Driver | `github.com/cocosip/go-opengauss` v0.1.3 |
+| Driver | `github.com/cocosip/go-opengauss` v0.2.0 |
 | Server | openGauss 7.x verified; 6.x and 5.x are M2 acceptance targets |
 | CGO | Not required; both the driver and this dialector are pure Go |
 
@@ -112,25 +114,37 @@ dialector.ServerVersion()     // "7.0.0", or "" when not read
 dialector.CompatibilityMode() // "B", or "" when unknown
 ```
 
-The mode matters because a **B-compatibility database (dolphin/MySQL mode) rejects `INSERT … ON CONFLICT`**
-with SQLSTATE `0A000`. In that mode the dialector emits MySQL's `ON DUPLICATE KEY UPDATE` instead (see
-[Upsert](#upsert)). Any other mode, or an unknown mode, uses the standard `ON CONFLICT` form.
+The mode matters because **B, C and D databases reject `INSERT … ON CONFLICT`** with SQLSTATE `0A000`.
+In those modes the dialector emits MySQL's `ON DUPLICATE KEY UPDATE` instead (see [Upsert](#upsert)).
+PG and A use the standard `ON CONFLICT` form; an unknown mode also uses the standard form.
+
+B also rejects `RETURNING` on the MySQL upsert form, so its upsert cannot read back generated values.
+C and D accept `RETURNING` there and can read them back, but reject updating a primary or unique key
+column; the dialector filters those columns out of `UpdateAll` and fails closed on an explicit
+assignment to one.
 
 Reading the mode is a server round trip. With `SkipInitializeWithVersion: true`, or when `Conn` is not an
 `*sql.DB` (for example a transaction), pass `CompatibilityMode`/`ServerVersion` yourself if you need the
-B-mode behavior — otherwise upserts are sent in the standard form and the server rejects them loudly.
+B/C/D behavior — otherwise upserts are sent in the standard form and the server rejects them loudly.
 
 ## Identifiers
 
-Every identifier is double-quoted, so `UserProfile` styled names, reserved words and mixed case all work.
-GORM's naming strategy turns `UserProfile` into the table `user_profiles` and the column `user_profile`;
-because the identifier is quoted, the generated name is used exactly as written. Input that is already
-quoted (`"x"`, `` `x` ``, `[x]`) is passed through rather than quoted twice.
+Every identifier is quoted, so `UserProfile` styled names, reserved words and mixed case all work. The
+PG, A, C and D modes use double quotes; a B-compatibility database uses backticks, because it reads a
+double-quoted token as a string literal. GORM's naming strategy turns `UserProfile` into the table
+`user_profiles` and the column `user_profile`; because the identifier is quoted, the generated name is
+used exactly as written. Input that is already quoted (`"x"`, `` `x` ``, `[x]`) is passed through rather
+than quoted twice.
 
 openGauss truncates identifiers at `NAMEDATALEN-1` = 63 bytes. When no naming strategy is supplied, the
 dialector installs `schema.NamingStrategy{IdentifierMaxLength: 63}`, so long names are truncated in Go —
 consistently — instead of silently by the server. A strategy you supply is never replaced; a zero
 `IdentifierMaxLength` on it is filled in with 63.
+
+The driver v0.2.0 `CopyIn`/`Listener` helpers follow the same rule on their own: when a B-mode table,
+column or channel needs quoting, they use backticks after probing `SHOW sql_compatibility`. The
+integration suite includes a mixed-case table and a reserved column name case, verified in PG, A, B,
+C and D.
 
 ## Using an existing pool
 
@@ -145,7 +159,7 @@ and stays untouched.
 
 ### Structured driver configuration
 
-`NewConnectorFromConfig` (driver v0.1.3) builds a connector from the driver's own `Config`, which is how a
+`NewConnectorFromConfig` (driver v0.1.3 and later) builds a connector from the driver's own `Config`, which is how a
 setting that a DSN spells awkwardly — `RuntimeParams`, a certificate pair, `connect_timeout` — is passed:
 
 ```go
@@ -166,6 +180,17 @@ db, err := gorm.Open(opengauss.New(opengauss.Config{Conn: sql.OpenDB(connector)}
 The dialector keeps one input shape (`DSN` or `Conn`) instead of mirroring the driver's config surface; a
 `*sql.DB` built this way is probed like any other.
 
+The same structured path carries the driver v0.2.0 options that a DSN cannot express:
+
+| Driver `Config` field | Effect |
+| --- | --- |
+| `Logger *slog.Logger` | Driver connection, prepare, query and command diagnostics; nil keeps the driver silent. This is separate from GORM's logger |
+| `NoticeHandler func(*opengauss.Error)` | Receives NOTICE and WARNING messages on pooled connections; the callback runs on the connection's read goroutine, so keep it short |
+| `PreparedBinaryResults bool` | Requests binary results for int2/int4/int8, bytea and uuid on prepared statements. Pair it with GORM's `PrepareStmt: true`; one-shot queries stay text |
+
+Assign them to the `Config` returned by `ParseDSN` before calling `NewConnectorFromConfig`, as in the
+example above. The dialector never exposes or rewrites these driver settings itself.
+
 ## Models and data types
 
 | Go type | Column | Notes |
@@ -184,6 +209,18 @@ The dialector keeps one input shape (`DSN` or `Conn`) instead of mirroring the d
 | `time.Time` | `timestamptz(6)` | `precision` tag, then `DefaultDatetimePrecision`, then 6 |
 | `[]byte` | `bytea` | written in the hex form; no wrapper needed on driver v0.1.3 (below) |
 | custom tag | verbatim | `gorm:"type:nvarchar2(20)"` is passed through |
+
+The driver v0.2.0 value types work through GORM with the same pass-through rule:
+
+| Field | Column | Notes |
+| --- | --- | --- |
+| `obdriver.NullTime` | `timestamptz(6)` | GORM infers `time.Time` from its first field; a nil value is SQL NULL |
+| `hstore.Hstore` | `hstore` | Requires `gorm:"type:hstore"` and the server's `hstore` extension. The extension is not created by `AutoMigrate` |
+| `time.Time` with infinity | `timestamptz` | Call `obdriver.EnableInfinityTs(negative, positive)` before scanning or binding `infinity`/`-infinity`; without it the server text stays text |
+
+`timetz`/`time` columns are reachable through an explicit tag and stay text-valued, as the driver
+returns them as text. `format_type` spellings such as `time with time zone` are normalized for
+AutoMigrate comparisons, so a repeated run does not rewrite a `time` column.
 
 Two boundaries are worth knowing before they surprise you:
 
@@ -302,21 +339,25 @@ db.Clauses(clause.OnConflict{
 db.Clauses(clause.OnConflict{DoNothing: true}).Create(&user)
 ```
 
-In a B-compatibility database the dialector rewrites that clause into `ON DUPLICATE KEY UPDATE`:
+In a B, C or D database the dialector rewrites that clause into `ON DUPLICATE KEY UPDATE`:
 
-| `clause.OnConflict` | B-mode SQL |
+| `clause.OnConflict` | B/C/D-mode SQL |
 | --- | --- |
-| `DoUpdates` / `UpdateAll` | `ON DUPLICATE KEY UPDATE "col"=VALUES("col")` |
-| `DoNothing` | `ON DUPLICATE KEY UPDATE "id"="id"` |
+| `DoUpdates` / `UpdateAll` | ``ON DUPLICATE KEY UPDATE `col`=VALUES(`col`)`` |
+| `DoNothing` | ``ON DUPLICATE KEY UPDATE `id`=`id` `` |
 | `Columns` | accepted and ignored: the MySQL form has no conflict target |
 | `Where`, `TargetWhere`, `OnConstraint` | **rejected** with `errUpsertUnsupported`, never half-rewritten |
 
-Two B-mode limitations come from the server, not from this package:
+The `DoNothing` example shows B's form. C and D reject assigning a key column, so there the dialector
+self-assigns the first non-key column and fails closed when the model has none.
 
-1. **No upsert can return a value.** The server rejects `RETURNING` on `INSERT … ON DUPLICATE KEY UPDATE`
-   (SQLSTATE `0A000`), and it rewrites the PostgreSQL `ON CONFLICT` spelling into the same statement before
-   rejecting it, so switching syntax does not help. The dialector drops `RETURNING`; `Save` of rows that
-   already carry their key works, and an upsert that relies on a generated key leaves it unset. Two correct
+Two limitations come from the server, not from this package:
+
+1. **No B-mode upsert can return a value.** The B server rejects `RETURNING` on
+   `INSERT … ON DUPLICATE KEY UPDATE` (SQLSTATE `0A000`), and it rewrites the PostgreSQL `ON CONFLICT`
+   spelling into the same statement before rejecting it, so switching syntax does not help. The dialector
+   drops `RETURNING` in B; `Save` of rows that already carry their key works, and an upsert that relies
+   on a generated key leaves it unset. C and D keep `RETURNING` and return the key. Two correct B-mode
    patterns exist:
 
    ```go
@@ -401,6 +442,36 @@ vectorTypes, err := opengauss.WithConn(db, func(ctx context.Context, conn *sql.C
   that would escape it — pass the `*sql.Tx` to the driver helper yourself. `CopyIn` takes a `*sql.Tx`, so a
   bulk load belongs in `db.Transaction`.
 
+The same bridge reaches the driver v0.2.0 per-session diagnostics:
+
+```go
+caps, err := opengauss.WithConn(db, func(ctx context.Context, conn *sql.Conn) (obdriver.Capabilities, error) {
+	return obdriver.DetectCapabilities(ctx, conn)
+})
+```
+
+`DetectCapabilities` reports version, hstore, vector types, logical decoding, LISTEN/NOTIFY and COPY
+progress with evidence; the report is cached on the physical session and is refused inside a transaction,
+which `WithConn` already rejects.
+
+The logical-replication helpers take a `*sql.DB`, not a pinned `*sql.Conn`, so use `db.DB()` instead of
+`WithConn`:
+
+```go
+sqlDB, err := db.DB()
+if err != nil {
+	return err
+}
+err = obdriver.CreateLogicalSlot(ctx, sqlDB, "app_slot", "mppdb_decoding")
+```
+
+`CreateLogicalSlot`, `DropLogicalSlot`, `ReadLogicalChanges` and `PeekLogicalChanges` need
+`wal_level=logical` and a free slot owned by an account with replication rights; the dialector does not
+wrap them. `QuoteIdentifier` and `QuoteLiteral` are also driver helpers. The dialector uses the driver's
+`QuoteLiteral` for `COMMENT ON COLUMN`, so a comment with a quote or backslash is emitted as a safe
+E-string. `QuoteIdentifier` returns standard double quotes; a caller targeting B mode must use backticks
+itself, while the driver's `CopyIn` and `Listener` helpers already choose backticks there.
+
 ## Testing
 
 ```sh
@@ -409,12 +480,18 @@ golangci-lint run --build-tags=integration ./...
 go test -tags=integration ./... -run '^$'   # compile the live suite
 
 # live acceptance (never committed; the suite skips without a DSN)
-OPENGAUSS_DSN="host=127.0.0.1 port=5432 user=app password=secret dbname=app sslmode=disable" \
+OPENGAUSS_DSN="host=127.0.0.1 port=5432 user=sysadmin password=secret dbname=app sslmode=require" \
   go test -tags=integration ./tests/integration -count=1
+
+# shared acceptance runner: JSON report for every configured target
+go run ./cmd/gorm-ogtest -out gorm-ogtest-report.json \
+  -target appdb="host=127.0.0.1 port=5432 user=sysadmin password=secret dbname=appdb sslmode=require"
 ```
 
+Use a `SYSADMIN` account for the live run so the logical-replication case executes instead of
+skipping on replication privileges. The listener case additionally needs `enable_thread_pool=off`.
 A missing `OPENGAUSS_DSN` is a skip, never a pass. Recorded results live in
-[docs/development.md](docs/development.md).
+[docs/development.md](docs/development.md) and [docs/compatibility.md](docs/compatibility.md).
 
 ## Documentation
 
@@ -422,7 +499,7 @@ A missing `OPENGAUSS_DSN` is a skip, never a pass. Recorded results live in
   Migrator, error translation, CI/CD, milestones, risks
 - [Development plan and progress](docs/development.md): tasks, dependencies, acceptance status, and the
   verification matrix of what has actually passed against a live server
-- `docs/compatibility.md`: feature × server version × compatibility mode matrix (planned, task G52)
+- [Compatibility matrix](docs/compatibility.md): feature × server version × compatibility mode matrix
 
 ## License
 
