@@ -5,18 +5,19 @@ This document defines the planned GORM dialector built on
 See [development.md](development.md) for implementation and acceptance status.
 
 - Module path: `github.com/cocosip/gorm-opengauss`; package name: `opengauss`
-- Development baseline: `gorm.io/gorm` **v1.31.2** (current latest); v1.25+ is a compatibility target,
-  and support claims require a completed version matrix
-- Driver baseline: `github.com/cocosip/go-opengauss` **v0.2.0** (remote module, no `replace`)
+- GORM baseline and verified version: `gorm.io/gorm` **v1.31.2**; older GORM versions are not part of
+  this release's support claim
+- Driver baseline: `github.com/cocosip/go-opengauss` **v0.3.0** (remote module, no `replace`)
 - Go version: **1.26.0**, as required by the underlying driver
-- Server targets: openGauss 7.x first (M1), then 6.x and 5.x (M2); database compatibility modes
-  A/B/C/PG/D are server semantics, not separate dialect profiles
+- Server baseline: openGauss 7.x (verified on 7.0.0 build 2397a86f); 6.x/5.x are not verified and are
+  out of scope for this release. All five database compatibility modes A/B/C/PG/D are supported and
+  live-verified on 7.0.0; they are server semantics, not separate dialect profiles
 
 ---
 
 ## 1. Background and constraints
 
-### 1.1 What the driver provides (verified against go-opengauss v0.2.0)
+### 1.1 What the driver provides (verified against go-opengauss v0.3.0)
 
 | Capability | Details | Implications for GORM |
 | --- | --- | --- |
@@ -38,7 +39,8 @@ See [development.md](development.md) for implementation and acceptance status.
 | Driver diagnostics | `Config.Logger *slog.Logger`, `Config.NoticeHandler`, `Config.PreparedBinaryResults` (prepared statements only), `DetectCapabilities` with per-session caching | Passed through the driver `Config` built into a `Conn`; the dialector adds no mirror fields (§3 D4). `PreparedBinaryResults` needs GORM `PrepareStmt: true` |
 | Additional values | `hstore.Hstore`, `NullTime`, `EnableInfinityTs`, `FormatTimestamp`, `ParseTimestamp`, `QuoteIdentifier`, `QuoteLiteral` | hstore needs `gorm:"type:hstore"`; `NullTime` maps through its `time.Time` field; timestamp helpers and quote helpers are caller-side. The dialector reuses `QuoteLiteral` for column comments |
 | Logical replication | `CreateLogicalSlot`, `DropLogicalSlot`, `ReadLogicalChanges`, `PeekLogicalChanges` (all take `*sql.DB`) | Called through `db.DB()`, not `WithConn`; they require `wal_level=logical` and replication rights |
-| B-mode identifiers | `CopyIn`/`Listener` probe `SHOW sql_compatibility` only when a name needs quoting and use backticks in B mode; `QuoteIdentifier` stays double-quoted | `QuoteTo` also uses backticks when the configured compatibility mode is B; the mixed-case/reserved-name live case passed in PG, A, B, C and D |
+| Compatibility mode | `Config.CompatibilityMode` and the `compatibilityMode`/`compatibility_mode` DSN accept `auto` (default), `A`, `B`, `C`, `PG` and `D`; a concrete declaration is validated on physical connection open, `auto` probes `SHOW sql_compatibility` lazily and pins the observed mode per connector (v0.3.0) | The dialector inherits a concrete DSN declaration and skips its `datcompatibility` query; its own concrete `Config.CompatibilityMode` is passed to the connector, and conflicting concrete declarations fail initialization. `QuoteTo` and the upsert builders use the same resolved mode; the declaration path is live-verified on 7.0.0 |
+| B-mode identifiers | A concrete mode is used directly; with `auto`, `CopyIn`/`Listener` probe `SHOW sql_compatibility` only when a name needs quoting (a `Listener` once at open) and use backticks in B mode; `QuoteIdentifier` stays double-quoted | `QuoteTo` also uses backticks when the compatibility mode is B; sharing a concrete declaration with the driver keeps COPY/Listener quoting in the same mode; the mixed-case/reserved-name live case passed in PG, A, B, C and D (including declared-mode `CopyIn`) |
 | Transport | `sslmode` disable/allow/prefer/require/verify-ca/verify-full, inline certificates, encrypted keys, registered TLS configs, `target_session_attrs`, `connect_timeout` | The dialect inherits the driver's policy and performs no TLS work of its own |
 
 One driver fact shapes this dialect:
@@ -65,6 +67,10 @@ driver, but it is no longer required.
 8. Documentation and tests for the driver v0.2.0 additions: structured `Logger`/`NoticeHandler`/
    `PreparedBinaryResults`, capability discovery, `hstore`, `NullTime`, infinity timestamps, logical
    replication helpers, quote helpers and B-mode identifier quoting.
+9. Documentation and tests for the driver v0.3.0 compatibility-mode declaration: DSN inheritance, `auto`
+   detection, conflicting declarations, unsupported values and passing the dialect's concrete mode to the
+   driver connector. Offline tests cover the parser rules; the live suite also opens declared-mode
+   connections and runs a mixed-case `CopyIn` through the declared driver mode.
 
 ### 1.3 Non-goals
 
@@ -118,7 +124,7 @@ type Config struct {
     DSN  string        // driver DSN: keyword/value or URL; required unless Conn is set
     Conn gorm.ConnPool // external pool; mutually exclusive with DSN
 
-    CompatibilityMode string // A, B, C, PG or D; empty = detect (internal pool or *sql.DB) / unknown
+    CompatibilityMode string // auto (or empty), A, B, C, PG or D; concrete = declared, empty/auto = detect (internal pool or *sql.DB) / unknown
 
     DefaultStringSize        uint // 0 → text
     DefaultDatetimePrecision *int // nil → 6 (openGauss TIMESTAMP/TIMESTAMPTZ max precision)
@@ -151,13 +157,18 @@ Rules:
    from `Initialize`.
 2. **Driver validation is not relaxed.** Unknown DSN parameters, invalid `sslmode`/`target_session_attrs`
    and missing credentials stay errors; the dialect adds no DSN keys and rewrites none.
-3. **The mode is read, not assumed.** A database's compatibility mode is a server property, so
-   `Initialize` reads `datcompatibility` from `pg_database` (and `CompatibilityMode` can supply it instead).
-   B, C and D reject `INSERT … ON CONFLICT` and need the MySQL upsert form (§5.6), so the builder is
-   installed for those three modes and nowhere else, and only when the caller did not supply its own
-   `ON CONFLICT` builder. B additionally rejects `RETURNING` on that statement,
-   while C and D accept it but reject assigning a primary or unique key column. PG and A accept the
-   PostgreSQL dialect this package emits. Mode-dependent semantics the dialect cannot emulate (A-mode
+3. **The mode is read or declared, never guessed.** A database's compatibility mode is a server property, so
+   `Initialize` reads `datcompatibility` from `pg_database` when no concrete mode is declared. A concrete
+   declaration comes from `Config.CompatibilityMode` or the driver's `compatibilityMode`/`compatibility_mode`
+   DSN setting (driver v0.3.0; `auto` and empty mean detect, any other value is rejected locally); two
+   different concrete declarations fail initialization, and a DSN declaration is inherited when the field is
+   auto/empty, skipping the dialect's query. When the dialector owns the pool, its concrete declaration is
+   passed to the driver connector so the driver validates it on physical connection open and its `CopyIn`
+   and `Listener` helpers quote with the same mode. B, C and D reject `INSERT … ON CONFLICT` and need the
+   MySQL upsert form (§5.6), so the builder is installed for those three modes and nowhere else, and only
+   when the caller did not supply its own `ON CONFLICT` builder. B additionally rejects `RETURNING` on that
+   statement, while C and D accept it but reject assigning a primary or unique key column. PG and A accept
+   the PostgreSQL dialect this package emits. Mode-dependent semantics the dialect cannot emulate (A-mode
    empty-string-as-NULL, B-mode bare-`numeric` rounding) stay documented boundaries.
 4. **External `Conn`.** Never modified, wrapped or closed by the dialect. Because the driver cannot be
    asked for metadata through an arbitrary `gorm.ConnPool`, the caller must supply `ServerVersion` or
@@ -179,7 +190,9 @@ Rules:
 ```
 Initialize(db)
  ├─ 1. Validate input exclusivity; reject both-empty and both-set
- ├─ 2. Build the candidate pool: NewConnector(DSN) → sql.OpenDB (no dialect-issued SQL yet)
+ ├─ 2. Build the candidate pool: ParseDSN → reconcile compatibilityMode (inherit the DSN declaration, reject
+ │      conflicts) → NewConnectorFromConfig when the dialector overrides the driver mode, else NewConnector(DSN)
+ │      → sql.OpenDB (no dialect-issued SQL yet)
  │      external Conn: use it as-is, never close it
  ├─ 3. Record the server version (§4.1) — fatal on an internal probe failure, tolerated when skipped
  ├─ 4. Install NowFunc (when the caller supplied none)
@@ -205,7 +218,7 @@ Initialize(db)
   through SQL: use `Config.ServerVersion` when set, otherwise record an unknown version. A `*sql.Tx`
   owner who wants a version supplies it in configuration.
 - **`SkipInitializeWithVersion`** skips the probe only. An unknown version is recorded, not fatal, and
-  no SQL form depends on it in M1 (§9).
+  no SQL form depends on it in this release (§9).
 - A version probe failure is an `Initialize` error: startup never continues with silently unknown
   capabilities when the caller asked for them.
 
@@ -249,9 +262,12 @@ and are escaped. Dots inside a quoted segment belong to that identifier rather t
 are never uppercased: GORM's naming strategy produces lower-case snake_case, and quoting makes the name
 exact while openGauss folds unquoted identifiers to lower case anyway.
 
-The driver's own `CopyIn` and `Listener` helpers follow the same B-mode rule independently (v0.2.0). A
-mixed-case table and a reserved column name are covered by the integration suite, which passed in PG, A
-and B.
+The driver's own `CopyIn` and `Listener` helpers follow the same B-mode rule (v0.3.0): a concrete
+`compatibilityMode` declaration is used and validated on physical connection open; with `auto` they probe
+`SHOW sql_compatibility` only when quoting needs it (a `Listener` once at its session open). When this
+dialector owns the pool, a concrete `CompatibilityMode` is shared with the connector so both layers agree.
+A mixed-case table and a reserved column name are covered by the integration suite, which passed in PG, A
+and B (and C/D on v0.2.0).
 
 ### 5.2 Placeholders and `Explain`
 
@@ -407,9 +423,9 @@ Rationale for the non-obvious rows:
 - **`double precision` instead of the PostgreSQL driver's bare `decimal`.** openGauss documents that a
   bare `numeric` in a B-compatibility database is `decimal(10,0)` and rounds; mapping a Go `float64` to it
   would lose precision without any error. `real`/`double precision` are unambiguous in every mode.
-- **`serial` family, not `IDENTITY`.** `serial` exists across 5.x–7.x and works with `RETURNING`; identity
+- **`serial` family, not `IDENTITY`.** `serial` exists across openGauss releases and works with `RETURNING`; identity
   columns are listed as new in 7.0.0 LTS, so using them would exclude the earlier targets this project
-  supports. G32 re-decides this only if `serial` support regresses or a sequence-less path is required.
+  supports. This choice is revisited only if `serial` support regresses or a sequence-less path is required.
 - **`timestamptz(p)` first.** The documented spelling is `TIMESTAMP[(p)] [WITH TIME ZONE]`; `timestamptz`
   is the PostgreSQL alias and is expected to be accepted (verify live, with `timestamp with time zone` as
   the fallback spelling). Timestamps are stored with a zone so a `time.Time` round trip is exact; a
@@ -463,7 +479,7 @@ for a slice kind, so the tag is required.
 - **Time** needs no option: the driver decodes `date`/`timestamp`/`timestamptz` to `time.Time` and encodes
   parameters with a zone offset. There is no `ParseTime` setting to get wrong.
 - **Empty string in an A-compatibility database equals NULL.** That is server semantics; the dialect does
-  not emulate or mask it. Documented as a boundary in the README and the compatibility matrix (M2).
+  not emulate or mask it. Documented as a boundary in the README and the compatibility matrix.
 - **`uint64` above `MaxInt64` is accepted by the driver.** `database/sql`'s default converter rejects such a
   value ("uint64 values with high bit set are not supported"); the driver's `driver.NamedValueChecker`
   (v0.1.2) converts a `uint64`/`uint` above `MaxInt64` into decimal text, which the server parses as
@@ -575,7 +591,7 @@ Rules:
   version()` probe (§4.1).
 - The banner parser tolerates a missing component, a release suffix (`-RC1`) and a build hash; a banner
   without a product word keeps its raw text and an unknown version.
-- **No SQL form is gated on the version in M1.** The two documented version-dependent forms are
+- **No SQL form is gated on the version in this release.** The two documented version-dependent forms are
   `INSERT … ON CONFLICT` (7.0.0 LTS) and `IDENTITY` columns (7.0.0 LTS); the dialect avoids identity
   entirely (§6.1) and lets the server reject an unsupported upsert before DML (§5.6). A gate may only be
   added with a live acceptance record that proves the older target fails and that the gate does not block
@@ -626,6 +642,9 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
    driver covers the paths that need a real `*sql.DB`: the startup probe issuing exactly one
    compatibility query, a skipped probe issuing none, a failed probe leaving the caller's pool usable,
    and `WithConn` borrowing, reusing, refusing a transaction and honouring a cancelled context.
+   Compatibility-mode declaration tests cover the canonical spellings (including `auto`), DSN inheritance
+   and the `compatibility_mode` alias, conflicting declarations, rejection of unsupported configured, DSN
+   and server-reported values, and override propagation into the driver `Config`.
    The same driver answers the Migrator's catalog queries, so every helper — `HasTable` through
    `AlterColumn` — runs offline and its generated SQL is asserted.
 2. **SQL and execution snapshots.** DryRun SQL for insert/select/update/delete, batch insert, upsert with
@@ -643,7 +662,10 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
    `-run OpenGauss` selects them.
    The v0.2.0 additions are integration cases too: `[]byte` without `Bytea`, arrays, `hstore`,
    `NullTime`, prepared binary results with GORM `PrepareStmt`, `WithConn` capability discovery, logical
-   replication helpers through `db.DB()`, and a mixed-case/reserved-name table.
+   replication helpers through `db.DB()`, and a mixed-case/reserved-name table. The current live suite
+   also covers declared-mode connections (both DSN spellings, `Config.CompatibilityMode` override,
+   conflict rejection, declared-mode `CopyIn`), live foreign-key/check error translation (SQLSTATE
+   `23503`/`23514`), column rename/drop and changed column comments.
 5. **Live acceptance is explicit and local.** CI compiles the integration suite only
    (`go test -tags=integration ./... -run '^$'`). A missing DSN is a **skip**, never a pass; a `-run`
    filter that matches nothing exits 0 and is never acceptance. Each completed integration task records
@@ -678,9 +700,9 @@ Rules:
 - `.gitattributes`: `* text=auto eol=lf` plus explicit LF for `.gitignore`, `.gitattributes` and
   `.golangci.yml`, so a Windows checkout with `core.autocrlf=true` cannot make `gofmt -l` disagree with
   Linux CI.
-- CI never needs a database. A release is cut only from a commit whose development plan shows every
-  in-scope task `✅`. For the first release, M1 and M3 are in scope; the openGauss 6.x/5.x part of M2
-  (G30/G33) remains open and is not claimed.
+- CI never needs a database. A release is cut only from a commit whose offline suite and live 7.0.0
+  acceptance record are green. For this release the scope is openGauss 7.0.0 with compatibility modes
+  A/B/C/PG/D, GORM v1.31.2 and Go 1.26.0; openGauss 6.x/5.x are not claimed.
 
 ---
 
@@ -690,7 +712,7 @@ Rules:
 | --- | --- | --- |
 | **M0** | Repository skeleton: module, README, CI/CD, lint, gitignore/gitattributes, docs, license | `go build ./...`, `go vet ./...`, `go mod tidy -diff` and `gofmt -l` clean; workflows present and lint-clean; docs reviewed |
 | **M1** | **Fully usable dialect on openGauss 7.x**: Config/entry points, `Initialize`, version probe, quoting, `$n` placeholders, types, `Bytea`, `RETURNING` create, Migrator, error translation | Offline units and snapshots pass; live 7.x CRUD/associations/transactions/savepoints/AutoMigrate/generated keys/upsert/pagination/type round trips pass, with the build and compat mode recorded |
-| **M2** | **Version and compatibility-mode matrix**: 6.x and 5.x targets, A/B/C/PG/D databases, upsert fallback if a target rejects `ON CONFLICT`, AutoMigrate hardening | Each claimed cell backed by a live run; every boundary either works or fails with a documented error |
+| **Deferred** | openGauss 6.x/5.x server-version matrix (no server available; out of scope for this release) | Not claimed |
 | **M3** | Extension bridge (`WithConn`, done), acceptance runner with a JSON report, `docs/compatibility.md` | Examples compile and run live; matrix published with no unverified `✅` |
 
 ---
@@ -706,16 +728,16 @@ Rules:
 | R5 | openGauss' PostgreSQL 9.2-era catalog may lack PG 10+ columns and syntax used by the PostgreSQL driver (`identity_increment`, `CREATE INDEX IF NOT EXISTS`) | Select only verified columns, detect serial through `nextval(...)`, verify each DDL form live, keep a fallback spelling per rejected form |
 | R6 | The driver reports unknown nullability | Read nullability from `information_schema.columns`; never infer it from driver metadata |
 | R7 | Exact decimals, JSON, UUID, arrays and vectors arrive as text | Document `string`/`Scanner`/`json.RawMessage` usage; test `float64`, `string` and `uint64` scan paths |
-| R8 | Database compatibility modes change server semantics (A: empty string is NULL; B: bare `numeric` rounds; B/C/D: `ON CONFLICT` rejected; B/C/D upsert key rules) | Treat modes as a server property: map Go floats without a declared precision to `double precision`, document the rest, and make each mode its own M2 acceptance target |
+| R8 | Database compatibility modes change server semantics (A: empty string is NULL; B: bare `numeric` rounds; B/C/D: `ON CONFLICT` rejected; B/C/D upsert key rules) | Treat modes as a server property: map Go floats without a declared precision to `double precision`, document the rest, and verify each mode live. All five modes are supported and live-verified on 7.0.0; openGauss 6.x/5.x are not verified in this release |
 | R9 | Identifier folding and the 63-byte limit | Always quote; install `IdentifierMaxLength: 63` when the caller supplied no naming strategy |
 | R10 | GORM closes `db.DB()` when `Initialize` fails, and also when its automatic ping fails | Attach the pool last and close only owned pools; test caller-pool usability through `gorm.Open`. GORM's own ping-failure close still applies to an external pool, so the README tells shared-pool callers to use `DisableAutomaticPing: true` when they own connectivity |
 | R11 | `sslmode` defaults to `prefer`; a plaintext-only listener fails to connect | Quick start always passes `sslmode`; README explains the default and the no-downgrade rule |
-| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`NewConnectorFromConfig`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion` and the v0.2.0 helpers this dialect documents, and re-run the whole matrix on every upgrade — v0.1.1 → v0.1.2 was re-verified live; v0.2.0 keeps `go build`, `go vet`, the offline suite and lint green, and its live re-run is recorded as G24 |
+| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`NewConnectorFromConfig`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion`, `CompatibilityMode` and the driver helpers this dialect documents, and re-run the offline and live 7.0.0 suites on every upgrade. The current verified combination is driver v0.3.0 with GORM v1.31.2 |
 | R13 | A lost `COMMIT` answer has an unknown outcome | Never retried; documented; error translation returns the driver error unchanged |
 | R14 | Users expect dolphin, CE, logical replication or oGRAC support | Named explicitly as non-goals (§1.3); no partial or guessed support |
 | R15 | A B-compatibility database rejects `RETURNING` on **any** upsert (SQLSTATE `0A000`, live for both `ON DUPLICATE KEY UPDATE` and `ON CONFLICT`, which the server rewrites internally) | The B-mode conflict builder drops `RETURNING` (§5.5); the dialect reads back no generated value for an upsert, `RowsAffected` stays correct, and `Save` of rows that carry their key is unaffected. There is no syntax-level workaround; §5.6 records the only two correct application patterns (write-then-read, update-then-insert). Reported upstream, not emulated |
 | R16 | A boolean literal column default is recorded as the text `false` whatever its value (live, `pg_get_expr` and `column_default`) | Report the declared default for that unresolved literal (§7) so AutoMigrate is stable; a real default change on a boolean column needs manual DDL. Reported upstream |
-| R17 | `database/sql`'s default converter rejects a `uint64` above `MaxInt64` | **Resolved in driver v0.1.2**: a `driver.NamedValueChecker` on the connection and the statement sends that value as decimal text (§6.2). The dialect had a temporary `BindVarTo` rewrite for v0.1.0 and removed it; the `18446744073709551615` boundary is covered by the live suite on v0.1.2 |
+| R17 | `database/sql`'s default converter rejects a `uint64` above `MaxInt64` | **Resolved in driver v0.1.2**: a `driver.NamedValueChecker` on the connection and the statement sends that value as decimal text (§6.2); the `18446744073709551615` boundary is covered by the live suite |
 | R18 | In a B database `<=>` is MySQL's null-safe equality, so a vector cosine distance written that way returns a boolean and sorts silently wrong | Document the verified alternatives (`<->`, `<#>`, the four distance functions) in §6.2 and the README, and pin every one of them with a live test that also proves `<=>` returns boolean there |
 
 ---
@@ -725,8 +747,8 @@ Rules:
 | # | Decision | Default taken here |
 | --- | --- | --- |
 | D1 | Module path and package name | `github.com/cocosip/gorm-opengauss`, package `opengauss`, matching the driver and the sibling projects |
-| D2 | License | MIT, matching `gorm-oceanbase`; the `LICENSE` file is task G06 |
+| D2 | License | MIT, matching `gorm-oceanbase` |
 | D3 | Minimum Go version | `1.26.0`, the driver's baseline |
-| D4 | Structured driver configuration (`Config.DSNConfig`) | Not added as a dialector field: `NewConnectorFromConfig` builds a `Connector` from the driver's `Config`, so a caller who needs structured settings — including v0.2.0 `Logger`, `NoticeHandler` and `PreparedBinaryResults` — passes `sql.OpenDB(connector)` through `Conn`. The dialector keeps one input shape (`DSN` or `Conn`) instead of mirroring the driver's config surface |
-| D5 | Integration DSN variable names | `OPENGAUSS_DSN` (M1 target); the acceptance runner also reads `OPENGAUSS_LEGACY_DSN` (5.x/6.x) and `OPENGAUSS_BCOMPAT_DSN`/`OPENGAUSS_CCOMPAT_DSN`/`OPENGAUSS_DCOMPAT_DSN` for the compatibility targets |
-| D6 | Auto-increment DDL | `serial` family in M1, re-decided in G32 only if live evidence forces it |
+| D4 | Structured driver configuration (`Config.DSNConfig`) | Not added as a dialector field: `NewConnectorFromConfig` builds a `Connector` from the driver's `Config`, so a caller who needs structured settings — including v0.2.0 `Logger`, `NoticeHandler` and `PreparedBinaryResults`, or the v0.3.0 `CompatibilityMode` — passes `sql.OpenDB(connector)` through `Conn`. The dialector keeps one input shape (`DSN` or `Conn`) instead of mirroring the driver's config surface; with a DSN, a concrete `Config.CompatibilityMode` is passed to the connector it owns, while an external pool must configure the driver side itself |
+| D5 | Integration DSN variable names | `OPENGAUSS_DSN` for the default target; the acceptance runner also reads `OPENGAUSS_BCOMPAT_DSN`/`OPENGAUSS_CCOMPAT_DSN`/`OPENGAUSS_DCOMPAT_DSN` for the compatibility targets and an optional `OPENGAUSS_LEGACY_DSN` (not verified in this release) |
+| D6 | Auto-increment DDL | `serial` family; revisited only if live evidence shows a regression or a sequence-less path is required |

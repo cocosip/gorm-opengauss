@@ -4,25 +4,32 @@ An openGauss dialector for [GORM](https://gorm.io), built on
 [go-opengauss](https://github.com/cocosip/go-opengauss) (the `database/sql` driver for the native openGauss
 wire protocol).
 
-> **Status: M1 implemented and M3 complete on the driver v0.2.0 baseline.** 105 offline tests pass with no database
-> (94.8% root-package statement coverage). The 29-test live suite passed on openGauss 7.0.0 (build 2397a86f) with
-> driver v0.2.0 and GORM v1.31.2, run as `SYSADMIN` (`ogadmin`), in PG (`appdb`), A (`appdb_a`), B
-> (`appdb_b`), C (`appdb_c`) and D (`appdb_d`): 27 pass / 2 skip in PG, A, C and D, 28 pass / 1 skip in
-> B. The skips are the B-only boundary case on non-B modes and the listener case while the server's
-> thread pool is on; the listener case passes separately with the thread pool temporarily off. The
-> logical-replication case passed in all five databases. The verification matrix in
-> [docs/development.md](docs/development.md) and [docs/compatibility.md](docs/compatibility.md) record
-> exactly what was executed against which target; 6.x/5.x servers remain M2 work.
+> **Status: release-ready for openGauss 7.0.0 on the driver v0.3.0 baseline.** 110 offline tests pass with no
+> database (94.2% root-package statement coverage). GORM is v1.31.2 and the module language version stays
+> `go 1.26.0`. The 33-test live suite passed on openGauss 7.0.0 (build 2397a86f) with driver v0.3.0 and GORM
+> v1.31.2 on 2026-12-17, run as `SYSADMIN` (`ogadmin`) over `sslmode=require`, in PG (`appdb`), A
+> (`appdb_a`), B (`appdb_b`), C (`appdb_c`) and D (`appdb_d`): 31 pass / 2 skip in PG, A, C and D, 32 pass /
+> 1 skip in B. The skips are the B-only boundary case on non-B modes and the listener case while the
+> server's thread pool is on; the listener case passed separately in all five databases with the thread pool
+> temporarily off and restored afterwards. The logical-replication case passed in all five as SYSADMIN.
+> Compatibility-mode declaration, foreign-key/check error translation, column rename/drop and changed column
+> comments are covered live too. The verification record is in [docs/development.md](docs/development.md);
+> the per-mode matrix is in [docs/compatibility.md](docs/compatibility.md). openGauss 6.x/5.x are not verified
+> in this release (no servers available; deferred).
 
 ## Requirements
 
 | Item | Baseline |
 | --- | --- |
 | Go | module `go 1.26.0` |
-| GORM | `gorm.io/gorm` v1.31.2 |
-| Driver | `github.com/cocosip/go-opengauss` v0.2.0 |
-| Server | openGauss 7.x verified; 6.x and 5.x are M2 acceptance targets |
+| GORM | `gorm.io/gorm` v1.31.2 (verified; older versions are not targeted) |
+| Driver | `github.com/cocosip/go-opengauss` v0.3.0 |
+| Server | openGauss 7.x verified (7.0.0); 6.x/5.x are not verified in this release (deferred) |
 | CGO | Not required; both the driver and this dialector are pure Go |
+
+All five database compatibility modes — **A, B, C, PG and D** — are supported. On openGauss 7.0.0 each
+was exercised live in the recorded run: B/C/D upserts automatically use `ON DUPLICATE KEY UPDATE`, and
+identifier quoting follows the mode (backticks in B, double quotes in PG/A/C/D).
 
 ```sh
 go get github.com/cocosip/gorm-opengauss
@@ -92,11 +99,11 @@ db, err := gorm.Open(dialector, &gorm.Config{})
 | --- | --- |
 | `DSN` | Driver DSN (keyword/value or URL). Exactly one of `DSN` and `Conn` is required |
 | `Conn` | Existing `gorm.ConnPool`. Never closed, wrapped or modified by the dialector |
-| `CompatibilityMode` | `A`, `B`, `C`, `PG` or `D`. Empty means "detect" for an internal pool or an `*sql.DB`; for any other pool it means unknown |
+| `CompatibilityMode` | `auto` (or empty), `A`, `B`, `C`, `PG` or `D`, case-insensitive. Empty/`auto` means "detect" for an internal pool or an `*sql.DB`; for any other pool it means unknown. A concrete value is declared to the driver when the dialector owns the pool |
 | `DefaultStringSize` | Column length for strings without a `size` tag. `0` emits `text` |
 | `DefaultDatetimePrecision` | Timestamp fractional precision; `nil` means microseconds (6) |
 | `DisableDatetimePrecision` | Emit `timestamptz` without a precision |
-| `SkipInitializeWithVersion` | Skip the startup probe entirely (no version, no compatibility-mode read) |
+| `SkipInitializeWithVersion` | Skip the startup probe entirely: no version read and no compatibility-mode read; a mode declared through `CompatibilityMode` or the DSN is still recorded |
 | `ServerVersion` | Supply the release (`"7.0.0"` or a full banner) instead of reading it |
 
 `Open` and `New` perform no networking: configuration and DSN errors surface from `gorm.Open` like any other
@@ -127,6 +134,25 @@ Reading the mode is a server round trip. With `SkipInitializeWithVersion: true`,
 `*sql.DB` (for example a transaction), pass `CompatibilityMode`/`ServerVersion` yourself if you need the
 B/C/D behavior — otherwise upserts are sent in the standard form and the server rejects them loudly.
 
+Driver v0.3.0 also lets the mode be **declared** instead of detected: the driver `Config.CompatibilityMode`
+field, or the DSN `compatibilityMode` setting with `compatibility_mode` as its only alias (`auto`, `A`, `B`,
+`C`, `PG`, `D`; values are case-insensitive). The dialector follows the same rules:
+
+- `opengauss.Open(dsn)` and `opengauss.New(Config{DSN: dsn})` inherit a concrete DSN declaration. The
+  `datcompatibility` query is skipped, `Dialector.CompatibilityMode()` reports the declared mode even with
+  `SkipInitializeWithVersion: true`, and the B/C/D upsert builder and quoting rules are selected from it.
+- `Config.CompatibilityMode` accepts the same spellings. `auto` and empty both mean "detect". A concrete
+  value wins over a DSN left at `auto`/omitted and is passed to the driver connector, so GORM-generated SQL,
+  `CopyIn` and `Listener` all use and validate the same mode. Two different concrete declarations (field
+  vs DSN) are rejected by `gorm.Open`.
+- The driver checks a concrete declaration against `SHOW sql_compatibility` when a physical connection
+  opens; an empty or mismatched server report is an error. Passing a concrete declaration therefore also
+  validates the mode before a `CopyIn` transaction begins, instead of letting an auto-mode probe fail
+  inside that transaction.
+- With an external `Conn`, the dialector cannot see or change the driver's `Config`. If you build the pool
+  with `NewConnectorFromConfig`, set `obdriver.Config.CompatibilityMode` (or put the key in the DSN) there
+  as well; `Config.CompatibilityMode` on this dialector only controls the SQL GORM generates.
+
 ## Identifiers
 
 Every identifier is quoted, so `UserProfile` styled names, reserved words and mixed case all work. The
@@ -142,10 +168,14 @@ dialector installs `schema.NamingStrategy{IdentifierMaxLength: 63}`, so long nam
 consistently — instead of silently by the server. A strategy you supply is never replaced; a zero
 `IdentifierMaxLength` on it is filled in with 63.
 
-The driver v0.2.0 `CopyIn`/`Listener` helpers follow the same rule on their own: when a B-mode table,
-column or channel needs quoting, they use backticks after probing `SHOW sql_compatibility`. The
-integration suite includes a mixed-case table and a reserved column name case, verified in PG, A, B,
-C and D.
+The driver v0.3.0 `CopyIn`/`Listener` helpers follow the same rule on their own: B mode uses backticks and
+PG/A/C/D use double quotes. A concrete `compatibilityMode` declaration is validated when the physical
+connection opens. With `auto`, `CopyIn` probes `SHOW sql_compatibility` only when a table, schema or column
+name needs quoting, and a `Listener` resolves the mode once when its session opens. When the dialector owns
+the pool, a concrete declaration from its `Config.CompatibilityMode` or DSN is shared with the driver, so
+both layers agree. The integration suite includes a mixed-case table and a reserved column name case,
+verified in PG, A, B, C and D on driver v0.2.0 and again in the v0.3.0 run (including `CopyIn` with the
+declared mode and mixed-case table).
 
 ## Using an existing pool
 
@@ -158,8 +188,9 @@ The dialector uses the pool as-is: it never closes, wraps or reconfigures it, an
 initialization leaves it usable. GORM itself closes the pool returned by `db.DB()` when its automatic ping
 fails, even for a pool supplied through `Conn`; pass `DisableAutomaticPing: true` when the caller owns a
 shared pool and handles connectivity itself. An `*sql.DB` is probed once for the version and the
-compatibility mode; any other `gorm.ConnPool` is not probed and stays untouched. When both `ServerVersion`
-and `CompatibilityMode` are configured, no connection is borrowed for initialization.
+compatibility mode; any other `gorm.ConnPool` is not probed and stays untouched. When `ServerVersion` and a
+concrete compatibility mode are both configured (in `Config` or the DSN), no connection is borrowed for
+initialization.
 
 ### Structured driver configuration
 
@@ -194,6 +225,10 @@ The same structured path carries the driver v0.2.0 options that a DSN cannot exp
 
 Assign them to the `Config` returned by `ParseDSN` before calling `NewConnectorFromConfig`, as in the
 example above. The dialector never exposes or rewrites these driver settings itself.
+
+The driver v0.3.0 `CompatibilityMode` field is set on that same parsed `Config`. For an external pool the
+dialector cannot read it back, so configure the driver side yourself when you use `CopyIn`/`Listener`
+through `WithConn` or `db.Transaction`; otherwise the two sides may resolve different modes.
 
 ## Models and data types
 
@@ -481,7 +516,8 @@ err = obdriver.CreateLogicalSlot(ctx, sqlDB, "app_slot", "mppdb_decoding")
 wrap them. `QuoteIdentifier` and `QuoteLiteral` are also driver helpers. The dialector uses the driver's
 `QuoteLiteral` for `COMMENT ON COLUMN`, so a comment with a quote or backslash is emitted as a safe
 E-string. `QuoteIdentifier` returns standard double quotes; a caller targeting B mode must use backticks
-itself, while the driver's `CopyIn` and `Listener` helpers already choose backticks there.
+itself, while the driver's `CopyIn` and `Listener` helpers choose the quote style from the resolved
+compatibility mode (including one declared in `obdriver.Config`).
 
 ## Testing
 

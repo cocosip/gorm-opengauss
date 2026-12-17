@@ -13,6 +13,16 @@
 // INSERT ... ON CONFLICT with SQLSTATE 0A000, so the dialect emits MySQL's
 // ON DUPLICATE KEY UPDATE there instead.
 //
+// Since driver v0.3.0 the mode can also be declared instead of detected:
+// Config.CompatibilityMode accepts auto (or empty), A, B, C, PG and D
+// case-insensitively, and a DSN may set compatibilityMode (with
+// compatibility_mode as its only alias). A concrete DSN declaration is
+// inherited without the datcompatibility probe. A concrete Config.CompatibilityMode
+// wins over a DSN left at auto and is passed to the driver connector when this
+// dialector owns the pool, so GORM-generated SQL plus the driver's CopyIn and
+// Listener helpers use and validate one mode. Conflicting concrete declarations
+// fail initialization. auto and empty still read the mode from the server.
+//
 // B also rejects RETURNING on any upsert: it rewrites ON CONFLICT into that
 // statement form internally, so the standard spelling fails the same way and no
 // syntax-level workaround exists. In B an upsert therefore cannot read back

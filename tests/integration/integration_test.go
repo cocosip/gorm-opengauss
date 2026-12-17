@@ -148,6 +148,40 @@ type quotedDocument struct {
 
 func (quotedDocument) TableName() string { return "og_it_Quoted" }
 
+// declaredDocument is used by the declared compatibility-mode test. Its table
+// name and one column require quoting in every mode.
+type declaredDocument struct {
+	ID     uint64 `gorm:"primaryKey"`
+	Name   string `gorm:"size:20"`
+	Select string `gorm:"column:select;size:20"`
+}
+
+func (declaredDocument) TableName() string { return "og_it_Declared" }
+
+// columnOpsModel is used by the live rename/drop column migration test.
+type columnOpsModel struct {
+	ID      uint64 `gorm:"primaryKey"`
+	OldName string `gorm:"size:20"`
+}
+
+func (columnOpsModel) TableName() string { return "og_it_column_ops" }
+
+// commentV1 and commentV2 share a table and differ only in a column comment.
+// The new comment carries a quote and a backslash to exercise COMMENT quoting.
+type commentV1 struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:20;comment:old comment"`
+}
+
+func (commentV1) TableName() string { return "og_it_comment_sync" }
+
+type commentV2 struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:20;comment:new 'quoted' \\ comment"`
+}
+
+func (commentV2) TableName() string { return "og_it_comment_sync" }
+
 // migrationV1 and migrationV2 describe the same table before and after an
 // incremental AutoMigrate: a widened column and two new ones.
 type migrationV1 struct {
@@ -535,6 +569,44 @@ func TestOpenGaussUpsertFieldAndErrorTranslation(t *testing.T) {
 	}
 }
 
+// TestOpenGaussErrorTranslationConstraints covers the two remaining SQLSTATE
+// mappings live: a foreign-key violation (23503) and a check violation
+// (23514), both through GORM's TranslateError path.
+func TestOpenGaussErrorTranslationConstraints(t *testing.T) {
+	requireDSN(t)
+	const (
+		parent = "og_it_err_parent"
+		child  = "og_it_err_child"
+	)
+	cleanup := func() {
+		_ = db.Exec("DROP TABLE IF EXISTS " + child).Error
+		_ = db.Exec("DROP TABLE IF EXISTS " + parent).Error
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+
+	if err := db.Exec("CREATE TABLE " + parent + " (id integer PRIMARY KEY)").Error; err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if err := db.Exec("CREATE TABLE " + child + " (id integer PRIMARY KEY, " +
+		"parent_id integer NOT NULL REFERENCES " + parent + "(id), " +
+		"amount integer NOT NULL CHECK (amount > 0))").Error; err != nil {
+		t.Fatalf("CREATE TABLE child: %v", err)
+	}
+	if err := db.Exec("INSERT INTO " + parent + " (id) VALUES (1)").Error; err != nil {
+		t.Fatalf("seed parent: %v", err)
+	}
+
+	err := db.Exec("INSERT INTO " + child + " (id, parent_id, amount) VALUES (1, 999, 10)").Error
+	if !errors.Is(err, gorm.ErrForeignKeyViolated) {
+		t.Fatalf("foreign key violation error = %v, want gorm.ErrForeignKeyViolated", err)
+	}
+	err = db.Exec("INSERT INTO " + child + " (id, parent_id, amount) VALUES (2, 1, 0)").Error
+	if !errors.Is(err, gorm.ErrCheckConstraintViolated) {
+		t.Fatalf("check violation error = %v, want gorm.ErrCheckConstraintViolated", err)
+	}
+}
+
 func TestOpenGaussPaginationAndLocking(t *testing.T) {
 	requireCleanTables(t)
 
@@ -709,15 +781,18 @@ func TestOpenGaussIncrementalAutoMigrate(t *testing.T) {
 		t.Fatalf("ColumnTypes: %v", err)
 	}
 	types := make(map[string]string, len(columns))
+	fullTypes := make(map[string]string, len(columns))
 	defaults := make(map[string]string, len(columns))
 	for _, column := range columns {
 		types[column.Name()] = normalizeForTest(column.DatabaseTypeName())
+		full, _ := column.ColumnType()
+		fullTypes[column.Name()] = normalizeForTest(full)
 		if value, ok := column.DefaultValue(); ok {
 			defaults[column.Name()] = value
 		}
 	}
-	if types["extra"] != "character varying(100)" {
-		t.Fatalf("extra type = %q, want character varying(100)", types["extra"])
+	if types["extra"] != "varchar" || fullTypes["extra"] != "character varying(100)" {
+		t.Fatalf("extra types = %q / %q, want varchar / character varying(100)", types["extra"], fullTypes["extra"])
 	}
 	if _, ok := types["added"]; !ok {
 		t.Fatalf("column added is missing: %v", types)
@@ -806,6 +881,97 @@ func TestOpenGaussMigratorIntrospection(t *testing.T) {
 	}
 	if tableType == nil || tableType.Type() != "BASE TABLE" {
 		t.Fatalf("TableType = %v", tableType)
+	}
+}
+
+// TestOpenGaussRenameAndDropColumn covers the two column DDL helpers inherited
+// from GORM's generic migrator live.
+func TestOpenGaussRenameAndDropColumn(t *testing.T) {
+	requireDSN(t)
+	t.Cleanup(func() { _ = db.Migrator().DropTable(&columnOpsModel{}) })
+	if err := db.Migrator().DropTable(&columnOpsModel{}); err != nil {
+		t.Fatalf("DropTable: %v", err)
+	}
+	if err := db.AutoMigrate(&columnOpsModel{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	if !db.Migrator().HasColumn(&columnOpsModel{}, "old_name") {
+		t.Fatalf("old_name column is missing after AutoMigrate")
+	}
+	if err := db.Migrator().RenameColumn(&columnOpsModel{}, "old_name", "renamed"); err != nil {
+		t.Fatalf("RenameColumn: %v", err)
+	}
+	if db.Migrator().HasColumn(&columnOpsModel{}, "old_name") {
+		t.Fatalf("old_name still exists after RenameColumn")
+	}
+	if !db.Migrator().HasColumn(&columnOpsModel{}, "renamed") {
+		t.Fatalf("renamed column is missing after RenameColumn")
+	}
+	if err := db.Migrator().DropColumn(&columnOpsModel{}, "renamed"); err != nil {
+		t.Fatalf("DropColumn: %v", err)
+	}
+	if db.Migrator().HasColumn(&columnOpsModel{}, "renamed") {
+		t.Fatalf("renamed column still exists after DropColumn")
+	}
+}
+
+// TestOpenGaussAutoMigrateUpdatesColumnComment covers changing an existing
+// column comment live, including a quote and a backslash, and keeps the
+// unchanged-comment run idempotent.
+func TestOpenGaussAutoMigrateUpdatesColumnComment(t *testing.T) {
+	requireDSN(t)
+	t.Cleanup(func() { _ = db.Migrator().DropTable(&commentV2{}) })
+	if err := db.Migrator().DropTable(&commentV2{}); err != nil {
+		t.Fatalf("DropTable: %v", err)
+	}
+	if err := db.AutoMigrate(&commentV1{}); err != nil {
+		t.Fatalf("AutoMigrate v1: %v", err)
+	}
+	comment := func() string {
+		columns, err := db.Migrator().ColumnTypes(&commentV2{})
+		if err != nil {
+			t.Fatalf("ColumnTypes: %v", err)
+		}
+		for _, column := range columns {
+			if column.Name() == "name" {
+				if value, ok := column.Comment(); ok {
+					return value
+				}
+			}
+		}
+		t.Fatalf("column name not found")
+		return ""
+	}
+	if got := comment(); got != "old comment" {
+		t.Fatalf("initial comment = %q, want %q", got, "old comment")
+	}
+
+	caps.reset()
+	if err := db.AutoMigrate(&commentV2{}); err != nil {
+		t.Fatalf("AutoMigrate v2: %v", err)
+	}
+	const updated = "new 'quoted' \\ comment"
+	if got := comment(); got != updated {
+		t.Fatalf("updated comment = %q, want %q", got, updated)
+	}
+	emitted := false
+	for _, statement := range caps.statements() {
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(statement)), "COMMENT ON COLUMN") {
+			emitted = true
+		}
+	}
+	if !emitted {
+		t.Fatalf("AutoMigrate did not emit COMMENT ON COLUMN for the changed comment: %v", caps.statements())
+	}
+
+	caps.reset()
+	if err := db.AutoMigrate(&commentV2{}); err != nil {
+		t.Fatalf("third AutoMigrate: %v", err)
+	}
+	for _, statement := range caps.statements() {
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(statement)), "COMMENT ON") {
+			t.Fatalf("unchanged comment emitted %q", statement)
+		}
 	}
 }
 
@@ -1188,6 +1354,124 @@ func TestOpenGaussQuotedIdentifiers(t *testing.T) {
 	}
 	if loaded.Select != "reserved" || loaded.MixedLabel != "mixed" {
 		t.Fatalf("quoted identifier round trip = %+v", loaded)
+	}
+}
+
+// TestOpenGaussDeclaredCompatibilityMode covers driver v0.3.0's declaration
+// path live: both DSN spellings are inherited without a startup probe, a
+// concrete Config.CompatibilityMode is passed to the driver connector (which
+// validates it and lets CopyIn quote the mixed-case table), and conflicting
+// concrete declarations are rejected.
+func TestOpenGaussDeclaredCompatibilityMode(t *testing.T) {
+	requireDSN(t)
+	mode := compatibilityMode(t)
+	lower := strings.ToLower(mode)
+	wantsMySQLUpsert := mode == "B" || mode == "C" || mode == "D"
+
+	for _, key := range []string{"compatibilityMode", "compatibility_mode"} {
+		dialector := opengauss.New(opengauss.Config{
+			DSN:                       dsn + " " + key + "=" + lower,
+			SkipInitializeWithVersion: true,
+		}).(*opengauss.Dialector)
+		declared, err := gorm.Open(dialector, &gorm.Config{
+			Logger:               logger.Discard,
+			DisableAutomaticPing: true,
+		})
+		if err != nil {
+			t.Fatalf("gorm.Open with %s: %v", key, err)
+		}
+		if got := dialector.CompatibilityMode(); got != mode {
+			t.Fatalf("%s=%s: CompatibilityMode() = %q, want %q", key, lower, got, mode)
+		}
+		result := declared.Session(&gorm.Session{DryRun: true}).
+			Clauses(clause.OnConflict{UpdateAll: true}).
+			Create(&declaredDocument{ID: 1, Name: "x"})
+		sqlText := result.Statement.SQL.String()
+		if got := strings.Contains(sqlText, "ON DUPLICATE KEY UPDATE"); got != wantsMySQLUpsert {
+			t.Fatalf("%s=%s upsert SQL = %q, want MySQL form %v", key, lower, sqlText, wantsMySQLUpsert)
+		}
+		if sqlDB, err := declared.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	}
+
+	declaredDB, err := gorm.Open(opengauss.New(opengauss.Config{
+		DSN:               dsn,
+		CompatibilityMode: lower,
+	}), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatalf("gorm.Open with Config.CompatibilityMode: %v", err)
+	}
+	sqlDB, err := declaredDB.DB()
+	if err != nil {
+		t.Fatalf("declaredDB.DB(): %v", err)
+	}
+	t.Cleanup(func() {
+		_ = declaredDB.Migrator().DropTable(&declaredDocument{})
+		_ = sqlDB.Close()
+	})
+	if err := declaredDB.Migrator().DropTable(&declaredDocument{}); err != nil {
+		t.Fatalf("DropTable: %v", err)
+	}
+	if err := declaredDB.AutoMigrate(&declaredDocument{}); err != nil {
+		t.Fatalf("AutoMigrate with declared mode: %v", err)
+	}
+
+	row := declaredDocument{Name: "first", Select: "reserved"}
+	if err := declaredDB.Create(&row).Error; err != nil {
+		t.Fatalf("Create with declared mode: %v", err)
+	}
+	if row.ID == 0 {
+		t.Fatalf("Create did not populate the key")
+	}
+	row.Name = "updated"
+	if err := declaredDB.Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error; err != nil {
+		t.Fatalf("upsert with declared mode: %v", err)
+	}
+	var loaded declaredDocument
+	if err := declaredDB.First(&loaded, row.ID).Error; err != nil {
+		t.Fatalf("First with declared mode: %v", err)
+	}
+	if loaded.Name != "updated" || loaded.Select != "reserved" {
+		t.Fatalf("declared-mode upsert round trip = %+v", loaded)
+	}
+
+	err = declaredDB.Transaction(func(tx *gorm.DB) error {
+		sqlTx, ok := tx.Statement.ConnPool.(*sql.Tx)
+		if !ok {
+			return fmt.Errorf("transaction pool is %T, want *sql.Tx", tx.Statement.ConnPool)
+		}
+		copyIn, err := obdriver.CopyIn(sqlTx, "og_it_Declared", "id", "select", "name")
+		if err != nil {
+			return err
+		}
+		if err := copyIn.Exec(1000, "copied", "copy-name"); err != nil {
+			_ = copyIn.Close()
+			return err
+		}
+		return copyIn.Close()
+	})
+	if err != nil {
+		t.Fatalf("CopyIn with declared mode: %v", err)
+	}
+	var copied declaredDocument
+	if err := declaredDB.First(&copied, 1000).Error; err != nil {
+		t.Fatalf("First after CopyIn: %v", err)
+	}
+	if copied.Select != "copied" || copied.Name != "copy-name" {
+		t.Fatalf("CopyIn round trip = %+v", copied)
+	}
+
+	conflicting := "B"
+	if mode == "B" {
+		conflicting = "PG"
+	}
+	_, err = gorm.Open(opengauss.New(opengauss.Config{
+		DSN:               dsn + " compatibilityMode=" + conflicting,
+		CompatibilityMode: mode,
+	}), &gorm.Config{Logger: logger.Discard})
+	if err == nil || !strings.Contains(err.Error(), "conflicts with the DSN compatibilityMode") {
+		t.Fatalf("conflicting declaration error = %v", err)
 	}
 }
 

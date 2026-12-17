@@ -33,15 +33,22 @@ const (
 // Config configures the dialector. Exactly one of DSN and Conn must be set.
 type Config struct {
 	// DSN is the driver's own connection string: libpq keyword/value or a URL.
-	// Unknown parameters are rejected by the driver, not by this package.
+	// Unknown parameters are rejected by the driver, not by this package. The
+	// driver's compatibilityMode (or compatibility_mode) setting is honored and
+	// shared with CompatibilityMode.
 	DSN string
 	// Conn is an existing pool. It is never closed or modified by this
 	// dialector, and it is never probed unless it is an *sql.DB.
 	Conn gorm.ConnPool
 
-	// CompatibilityMode is the database compatibility mode: A, B, C, PG or D.
-	// Empty means "detect" for an internal or *sql.DB pool, and "unknown" for
-	// any other pool, which falls back to the standard ON CONFLICT syntax.
+	// CompatibilityMode is the database compatibility mode: auto (or empty),
+	// A, B, C, PG or D. Case and surrounding space are ignored. Empty and auto
+	// mean "detect" for an internal or *sql.DB pool, and "unknown" for any
+	// other pool, which falls back to the standard ON CONFLICT syntax. When the
+	// dialector owns the pool, a concrete mode is also declared to the driver,
+	// so its COPY and Listener identifiers use and validate that mode. For a
+	// DSN, the driver's compatibilityMode setting is inherited; a different
+	// concrete declaration here fails initialization.
 	CompatibilityMode string
 
 	// DefaultStringSize is the column length used for strings without a size
@@ -119,7 +126,16 @@ func (d *Dialector) Initialize(db *gorm.DB) error {
 	pool := d.Config.Conn
 	var owned *sql.DB
 	if pool == nil {
-		connector, err := obdriver.NewConnector(d.Config.DSN)
+		driverConfig, override, err := d.Config.resolveDriverConfig()
+		if err != nil {
+			return fmt.Errorf("opengauss: %w", err)
+		}
+		var connector *obdriver.Connector
+		if override {
+			connector, err = obdriver.NewConnectorFromConfig(*driverConfig)
+		} else {
+			connector, err = obdriver.NewConnector(d.Config.DSN)
+		}
 		if err != nil {
 			return fmt.Errorf("opengauss: %w", err)
 		}
@@ -186,19 +202,57 @@ func (c *Config) validate() error {
 	case c.DSN == "" && c.Conn == nil:
 		return errors.New("opengauss: one of DSN or Conn is required")
 	}
-	c.CompatibilityMode = normalizeCompat(c.CompatibilityMode)
+	mode, ok := canonicalCompat(c.CompatibilityMode)
+	if !ok {
+		return fmt.Errorf("opengauss: unsupported compatibility mode %q: use auto, A, B, C, PG or D", c.CompatibilityMode)
+	}
+	c.CompatibilityMode = mode
 	return nil
 }
 
-// normalizeCompat upper-cases a configured compatibility mode and leaves an
-// empty or unrecognized value empty, which means "unknown".
-func normalizeCompat(mode string) string {
+// canonicalCompat folds a configured compatibility mode to its canonical
+// spelling. Empty and auto both mean that no concrete mode was declared and
+// return ""; ok is false for an unsupported value.
+func canonicalCompat(mode string) (canonical string, ok bool) {
 	switch mode = strings.ToUpper(strings.TrimSpace(mode)); mode {
+	case "", "AUTO":
+		return "", true
 	case "A", "B", "C", "PG", "D":
-		return mode
+		return mode, true
 	default:
-		return ""
+		return "", false
 	}
+}
+
+// resolveDriverConfig parses the DSN with the driver's own parser and
+// reconciles the compatibility mode declared here with the driver's
+// compatibilityMode (or compatibility_mode) setting. A concrete declaration on
+// the dialector wins over auto; two different concrete declarations are
+// rejected. The effective declaration is recorded in c.CompatibilityMode
+// (empty when the mode still has to be detected). The boolean reports whether
+// the driver Config must be passed to NewConnectorFromConfig because the
+// dialector's declaration overrides the DSN.
+func (c *Config) resolveDriverConfig() (*obdriver.Config, bool, error) {
+	driverConfig, err := obdriver.ParseDSN(c.DSN)
+	if err != nil {
+		return nil, false, err
+	}
+	dsnMode := string(driverConfig.CompatibilityMode)
+	if dsnMode == string(obdriver.CompatibilityModeAuto) {
+		dsnMode = ""
+	}
+	switch {
+	case c.CompatibilityMode != "" && dsnMode != "" && c.CompatibilityMode != dsnMode:
+		return nil, false, fmt.Errorf(
+			"CompatibilityMode %q conflicts with the DSN compatibilityMode %q", c.CompatibilityMode, dsnMode)
+	case c.CompatibilityMode == "":
+		c.CompatibilityMode = dsnMode
+	}
+	override := c.CompatibilityMode != "" && string(driverConfig.CompatibilityMode) != c.CompatibilityMode
+	if override {
+		driverConfig.CompatibilityMode = obdriver.CompatibilityMode(c.CompatibilityMode)
+	}
+	return driverConfig, override, nil
 }
 
 // serverInfo is what initialization learns about the server before any GORM
@@ -272,7 +326,11 @@ func readCompatibilityMode(ctx context.Context, conn *sql.Conn) (string, error) 
 	if err := conn.QueryRowContext(ctx, query).Scan(&mode); err != nil {
 		return "", fmt.Errorf("opengauss: read database compatibility mode: %w", err)
 	}
-	return normalizeCompat(mode), nil
+	canonical, ok := canonicalCompat(mode)
+	if !ok || canonical == "" {
+		return "", fmt.Errorf("opengauss: database reported unsupported compatibility mode %q: use A, B, C, PG or D", mode)
+	}
+	return canonical, nil
 }
 
 // Migrator implements gorm.Dialector.
