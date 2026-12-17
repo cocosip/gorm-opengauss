@@ -7,7 +7,7 @@ See [development.md](development.md) for implementation and acceptance status.
 - Module path: `github.com/cocosip/gorm-opengauss`; package name: `opengauss`
 - GORM baseline and verified version: `gorm.io/gorm` **v1.31.2**; older GORM versions are not part of
   this release's support claim
-- Driver baseline: `github.com/cocosip/go-opengauss` **v0.3.0** (remote module, no `replace`)
+- Driver baseline: `github.com/cocosip/go-opengauss` **v0.3.1** (remote module, no `replace`)
 - Go version: **1.26.0**, as required by the underlying driver
 - Server baseline: openGauss 7.x (verified on 7.0.0 build 2397a86f); 6.x/5.x are not verified and are
   out of scope for this release. All five database compatibility modes A/B/C/PG/D are supported and
@@ -241,7 +241,7 @@ GORM v1.31.2 closes the pool it obtains through `db.DB()` when `Dialector.Initia
 | Aspect | Behavior |
 | --- | --- |
 | `Name()` | `"opengauss"` |
-| `QuoteTo` | Double quotes in PG/A/C/D, backticks in B; embedded active quote characters are doubled, dotted segments are quoted individually (dots inside quotes stay in that identifier), segments already quoted with the active character pass through; identifiers are never uppercased |
+| `QuoteTo` | Double quotes in PG/A/C/D, backticks in B; a B-mode name containing a backtick is a `U&"..."` identifier (backslashes and double quotes doubled); embedded active quote characters are doubled, dotted segments are quoted individually (dots inside quotes stay in that identifier), segments already quoted with the active character pass through; identifiers are never uppercased |
 | `BindVarTo` | `$n`, counters derived from `stmt.Vars` |
 | `DefaultValueOf` | `DEFAULT` |
 | `Explain` | `logger.ExplainSQL(sql, numericPlaceholder, '\'', vars...)` where `numericPlaceholder` matches `\$\d+` |
@@ -256,13 +256,16 @@ GORM v1.31.2 closes the pool it obtains through `db.DB()` when `Dialector.Initia
 
 `QuoteTo` wraps each dotted segment in `"` in the PostgreSQL-shaped modes and in backticks in a
 B-compatibility database, where a double-quoted token is a string literal. Embedded active quote
-characters are doubled. A segment already quoted with the mode's own quote character is left untouched so
-a caller's explicit SQL is not quoted twice; other quote characters are ordinary identifier characters
-and are escaped. Dots inside a quoted segment belong to that identifier rather than splitting it. Names
-are never uppercased: GORM's naming strategy produces lower-case snake_case, and quoting makes the name
-exact while openGauss folds unquoted identifiers to lower case anyway.
+characters are doubled. B mode's backtick syntax cannot escape an embedded backtick, so a B-mode name
+containing one is written as a `U&"..."` identifier (backslashes and double quotes inside it are doubled).
+A segment already quoted with the mode's own quote character, or as a `U&"..."` identifier in B mode, is
+left untouched so a caller's explicit SQL is not quoted twice; other quote characters are ordinary
+identifier characters and are escaped. Dots inside a quoted segment belong to that identifier rather than
+splitting it. Names are never uppercased: GORM's naming strategy produces lower-case snake_case, and
+quoting makes the name exact while openGauss folds unquoted identifiers to lower case anyway.
 
-The driver's own `CopyIn` and `Listener` helpers follow the same B-mode rule (v0.3.0): a concrete
+The driver's own `CopyIn` and `Listener` helpers follow the same B-mode rule (v0.3.0; the `U&"..."` form
+for a name containing a backtick since v0.3.1): a concrete
 `compatibilityMode` declaration is used and validated on physical connection open; with `auto` they probe
 `SHOW sql_compatibility` only when quoting needs it (a `Listener` once at its session open). When this
 dialector owns the pool, a concrete `CompatibilityMode` is shared with the connector so both layers agree.
@@ -732,7 +735,7 @@ Rules:
 | R9 | Identifier folding and the 63-byte limit | Always quote; install `IdentifierMaxLength: 63` when the caller supplied no naming strategy |
 | R10 | GORM closes `db.DB()` when `Initialize` fails, and also when its automatic ping fails | Attach the pool last and close only owned pools; test caller-pool usability through `gorm.Open`. GORM's own ping-failure close still applies to an external pool, so the README tells shared-pool callers to use `DisableAutomaticPing: true` when they own connectivity |
 | R11 | `sslmode` defaults to `prefer`; a plaintext-only listener fails to connect | Quick start always passes `sslmode`; README explains the default and the no-downgrade rule |
-| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`NewConnectorFromConfig`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion`, `CompatibilityMode` and the driver helpers this dialect documents, and re-run the offline and live 7.0.0 suites on every upgrade. The current verified combination is driver v0.3.0 with GORM v1.31.2 |
+| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`NewConnectorFromConfig`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion`, `CompatibilityMode` and the driver helpers this dialect documents, and re-run the offline and live 7.0.0 suites on every upgrade. The current dependency baseline is driver v0.3.1 with GORM v1.31.2; the last recorded live run was on v0.3.0 |
 | R13 | A lost `COMMIT` answer has an unknown outcome | Never retried; documented; error translation returns the driver error unchanged |
 | R14 | Users expect dolphin, CE, logical replication or oGRAC support | Named explicitly as non-goals (§1.3); no partial or guessed support |
 | R15 | A B-compatibility database rejects `RETURNING` on **any** upsert (SQLSTATE `0A000`, live for both `ON DUPLICATE KEY UPDATE` and `ON CONFLICT`, which the server rewrites internally) | The B-mode conflict builder drops `RETURNING` (§5.5); the dialect reads back no generated value for an upsert, `RowsAffected` stays correct, and `Save` of rows that carry their key is unaffected. There is no syntax-level workaround; §5.6 records the only two correct application patterns (write-then-read, update-then-insert). Reported upstream, not emulated |

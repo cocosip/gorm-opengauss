@@ -3,8 +3,9 @@
 // It is built on github.com/cocosip/go-opengauss, the database/sql driver for
 // the native openGauss wire protocol, and generates PostgreSQL-dialect SQL:
 // $n placeholders, quoted identifiers (double quotes in PG/A/C/D and backticks
-// in B), INSERT ... RETURNING for generated keys, native LIMIT/OFFSET, and
-// native row locking.
+// in B; a B-mode name containing a backtick uses a U&"..." identifier), INSERT
+// ... RETURNING for generated keys, native LIMIT/OFFSET, and native row
+// locking.
 //
 // # Server compatibility modes
 //

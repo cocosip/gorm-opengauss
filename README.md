@@ -4,8 +4,8 @@ An openGauss dialector for [GORM](https://gorm.io), built on
 [go-opengauss](https://github.com/cocosip/go-opengauss) (the `database/sql` driver for the native openGauss
 wire protocol).
 
-> **Status: release-ready for openGauss 7.0.0 on the driver v0.3.0 baseline.** 110 offline tests pass with no
-> database (94.2% root-package statement coverage). GORM is v1.31.2 and the module language version stays
+> **Status: release-ready for openGauss 7.0.0 on the driver v0.3.1 baseline.** 110 offline tests pass with no
+> database (94.4% root-package statement coverage). GORM is v1.31.2 and the module language version stays
 > `go 1.26.0`. The 33-test live suite passed on openGauss 7.0.0 (build 2397a86f) with driver v0.3.0 and GORM
 > v1.31.2 on 2026-12-17, run as `SYSADMIN` (`ogadmin`) over `sslmode=require`, in PG (`appdb`), A
 > (`appdb_a`), B (`appdb_b`), C (`appdb_c`) and D (`appdb_d`): 31 pass / 2 skip in PG, A, C and D, 32 pass /
@@ -23,7 +23,7 @@ wire protocol).
 | --- | --- |
 | Go | module `go 1.26.0` |
 | GORM | `gorm.io/gorm` v1.31.2 (verified; older versions are not targeted) |
-| Driver | `github.com/cocosip/go-opengauss` v0.3.0 |
+| Driver | `github.com/cocosip/go-opengauss` v0.3.1 |
 | Server | openGauss 7.x verified (7.0.0); 6.x/5.x are not verified in this release (deferred) |
 | CGO | Not required; both the driver and this dialector are pure Go |
 
@@ -157,11 +157,13 @@ field, or the DSN `compatibilityMode` setting with `compatibility_mode` as its o
 
 Every identifier is quoted, so `UserProfile` styled names, reserved words and mixed case all work. The
 PG, A, C and D modes use double quotes; a B-compatibility database uses backticks, because it reads a
-double-quoted token as a string literal. GORM's naming strategy turns `UserProfile` into the table
-`user_profiles` and the column `user_profile`; because the identifier is quoted, the generated name is
-used exactly as written. A segment already quoted with the mode's own quote character (double quotes in
-PG/A/C/D, backticks in B) is preserved rather than quoted twice; other quote characters are treated as
-ordinary characters and escaped. A dot inside a quoted segment stays part of that identifier.
+double-quoted token as a string literal. A B-mode name that contains a backtick uses a `U&"..."` identifier
+instead, because backtick quoting cannot escape an embedded backtick; backslashes and double quotes inside
+it are doubled. GORM's naming strategy turns `UserProfile` into the table `user_profiles` and the column
+`user_profile`; because the identifier is quoted, the generated name is used exactly as written. A segment
+already quoted with the mode's own quote character (double quotes in PG/A/C/D, backticks in B) is
+preserved rather than quoted twice; other quote characters are treated as ordinary characters and escaped.
+A dot inside a quoted segment stays part of that identifier.
 
 openGauss truncates identifiers at `NAMEDATALEN-1` = 63 bytes. When no naming strategy is supplied, the
 dialector installs `schema.NamingStrategy{IdentifierMaxLength: 63}`, so long names are truncated in Go —
@@ -169,7 +171,8 @@ consistently — instead of silently by the server. A strategy you supply is nev
 `IdentifierMaxLength` on it is filled in with 63.
 
 The driver v0.3.0 `CopyIn`/`Listener` helpers follow the same rule on their own: B mode uses backticks and
-PG/A/C/D use double quotes. A concrete `compatibilityMode` declaration is validated when the physical
+PG/A/C/D use double quotes; since v0.3.1 a B-mode name containing a backtick uses the `U&"..."` form too.
+A concrete `compatibilityMode` declaration is validated when the physical
 connection opens. With `auto`, `CopyIn` probes `SHOW sql_compatibility` only when a table, schema or column
 name needs quoting, and a `Listener` resolves the mode once when its session opens. When the dialector owns
 the pool, a concrete declaration from its `Config.CompatibilityMode` or DSN is shared with the driver, so
@@ -516,8 +519,9 @@ err = obdriver.CreateLogicalSlot(ctx, sqlDB, "app_slot", "mppdb_decoding")
 wrap them. `QuoteIdentifier` and `QuoteLiteral` are also driver helpers. The dialector uses the driver's
 `QuoteLiteral` for `COMMENT ON COLUMN`, so a comment with a quote or backslash is emitted as a safe
 E-string. `QuoteIdentifier` returns standard double quotes; a caller targeting B mode must use backticks
-itself, while the driver's `CopyIn` and `Listener` helpers choose the quote style from the resolved
-compatibility mode (including one declared in `obdriver.Config`).
+itself (or a `U&"..."` identifier when the name contains a backtick), while the driver's `CopyIn` and
+`Listener` helpers choose the quote style from the resolved compatibility mode (including one declared in
+`obdriver.Config`).
 
 ## Testing
 

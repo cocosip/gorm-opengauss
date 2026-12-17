@@ -15,8 +15,11 @@ current dependency set.
 | GORM | `gorm.io/gorm` **v1.31.2** |
 | Go | module `go 1.26.0`; build, tests and lint run with the `go1.26.0` toolchain |
 | Other dependencies | `jinzhu/inflection v1.0.0`, `jinzhu/now v1.1.5`, `golang.org/x/text v0.45.0` (latest compatible versions) |
-| Offline suite | **110 tests pass**, 94.2% root-package statement coverage, `golangci-lint` 0 issues |
+| Offline suite | **110 tests pass**, 94.4% root-package statement coverage, `golangci-lint` 0 issues |
 | Live suite | **33 integration tests**; see the recorded run below |
+
+The module pins driver v0.3.1 (the B-mode `U&"..."` identifier quoting patch); the recorded live run below was
+made with driver v0.3.0.
 
 ### Scope
 

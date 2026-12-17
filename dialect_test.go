@@ -45,7 +45,12 @@ func TestQuoteToUsesBackticksInCompatibilityModeB(t *testing.T) {
 	}{
 		{in: "users", want: "`users`"},
 		{in: "public.users", want: "`public`.`users`"},
-		{in: "weird`name", want: "`weird``name`"},
+		{in: "weird`name", want: "U&\"weird`name\""},
+		{in: "a`b\"c\\d", want: "U&\"a`b\"\"c\\\\d\""},
+		{in: "schema.weird`name", want: "`schema`.U&\"weird`name\""},
+		{in: "U&\"weird`name\"", want: "U&\"weird`name\""},
+		{in: "U&\"a.b\"", want: "U&\"a.b\""},
+		{in: "schema.U&\"a.b\"", want: "`schema`.U&\"a.b\""},
 		{in: "", want: ""},
 		{in: "*", want: "*"},
 		{in: `"already"`, want: "`\"already\"`"},
