@@ -4,11 +4,13 @@ This document defines the planned GORM dialector built on
 [go-opengauss](https://github.com/cocosip/go-opengauss) (the `database/sql` driver) for **openGauss**.
 See [development.md](development.md) for implementation and acceptance status.
 
+- Release: **v0.4.0** (Go 1.27.0, driver v0.4.0, GORM v1.31.2; toolchain and dependency maintenance,
+  no dialect code change)
 - Module path: `github.com/cocosip/gorm-opengauss`; package name: `opengauss`
 - GORM baseline and verified version: `gorm.io/gorm` **v1.31.2**; older GORM versions are not part of
   this release's support claim
-- Driver baseline: `github.com/cocosip/go-opengauss` **v0.3.1** (remote module, no `replace`)
-- Go version: **1.26.0**, as required by the underlying driver
+- Driver baseline: `github.com/cocosip/go-opengauss` **v0.4.0** (remote module, no `replace`)
+- Go version: **1.27.0**, as required by the underlying driver
 - Server baseline: openGauss 7.x (verified on 7.0.0 build 2397a86f); 6.x/5.x are not verified and are
   out of scope for this release. All five database compatibility modes A/B/C/PG/D are supported and
   live-verified on 7.0.0; they are server semantics, not separate dialect profiles
@@ -689,8 +691,8 @@ Derived from `gorm-oceanbase`, which is the reference for this project's pipelin
 
 Rules:
 
-- The module declares `go 1.26.0`; CI runs a `1.27.x` toolchain with `GOTOOLCHAIN: local`, because the
-  module's language version and the build toolchain are independent and `golangci-lint` v2.14.0 needs 1.27.
+- The module declares `go 1.27.0`; CI runs a `1.27.x` toolchain with `GOTOOLCHAIN: local`, matching the
+  driver's minimum and `golangci-lint` v2.14.0's requirement.
 - Lint job: `gofmt -l` over `git ls-files '*.go'`, `go mod tidy -diff`, `actionlint` (pinned), and
   `golangci-lint` v2.14.0 with `--build-tags=integration` so the integration suite is linted too.
 - `.golangci.yml`: `version: "2"`, `timeout: 10m`, linters `errcheck`, `govet`, `ineffassign`,
@@ -705,7 +707,7 @@ Rules:
   Linux CI.
 - CI never needs a database. A release is cut only from a commit whose offline suite and live 7.0.0
   acceptance record are green. For this release the scope is openGauss 7.0.0 with compatibility modes
-  A/B/C/PG/D, GORM v1.31.2 and Go 1.26.0; openGauss 6.x/5.x are not claimed.
+  A/B/C/PG/D, GORM v1.31.2 and Go 1.27.0; openGauss 6.x/5.x are not claimed.
 
 ---
 
@@ -735,7 +737,7 @@ Rules:
 | R9 | Identifier folding and the 63-byte limit | Always quote; install `IdentifierMaxLength: 63` when the caller supplied no naming strategy |
 | R10 | GORM closes `db.DB()` when `Initialize` fails, and also when its automatic ping fails | Attach the pool last and close only owned pools; test caller-pool usability through `gorm.Open`. GORM's own ping-failure close still applies to an external pool, so the README tells shared-pool callers to use `DisableAutomaticPing: true` when they own connectivity |
 | R11 | `sslmode` defaults to `prefer`; a plaintext-only listener fails to connect | Quick start always passes `sslmode`; README explains the default and the no-downgrade rule |
-| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`NewConnectorFromConfig`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion`, `CompatibilityMode` and the driver helpers this dialect documents, and re-run the offline and live 7.0.0 suites on every upgrade. The current dependency baseline is driver v0.3.1 with GORM v1.31.2; the last recorded live run was on v0.3.0 |
+| R12 | The driver is pre-1.0 and its API may change | Pin the version, depend only on `NewConnector`/`NewConnectorFromConfig`/`ParseDSN`/`DetectServerVersion`/`Error`/`ServerVersion`, `CompatibilityMode` and the driver helpers this dialect documents, and re-run the offline and live 7.0.0 suites on every upgrade. The current dependency baseline is driver v0.4.0 with GORM v1.31.2; the last recorded live run was on v0.3.0 |
 | R13 | A lost `COMMIT` answer has an unknown outcome | Never retried; documented; error translation returns the driver error unchanged |
 | R14 | Users expect dolphin, CE, logical replication or oGRAC support | Named explicitly as non-goals (§1.3); no partial or guessed support |
 | R15 | A B-compatibility database rejects `RETURNING` on **any** upsert (SQLSTATE `0A000`, live for both `ON DUPLICATE KEY UPDATE` and `ON CONFLICT`, which the server rewrites internally) | The B-mode conflict builder drops `RETURNING` (§5.5); the dialect reads back no generated value for an upsert, `RowsAffected` stays correct, and `Save` of rows that carry their key is unaffected. There is no syntax-level workaround; §5.6 records the only two correct application patterns (write-then-read, update-then-insert). Reported upstream, not emulated |
@@ -751,7 +753,7 @@ Rules:
 | --- | --- | --- |
 | D1 | Module path and package name | `github.com/cocosip/gorm-opengauss`, package `opengauss`, matching the driver and the sibling projects |
 | D2 | License | MIT, matching `gorm-oceanbase` |
-| D3 | Minimum Go version | `1.26.0`, the driver's baseline |
+| D3 | Minimum Go version | `1.27.0`, the driver's baseline |
 | D4 | Structured driver configuration (`Config.DSNConfig`) | Not added as a dialector field: `NewConnectorFromConfig` builds a `Connector` from the driver's `Config`, so a caller who needs structured settings — including v0.2.0 `Logger`, `NoticeHandler` and `PreparedBinaryResults`, or the v0.3.0 `CompatibilityMode` — passes `sql.OpenDB(connector)` through `Conn`. The dialector keeps one input shape (`DSN` or `Conn`) instead of mirroring the driver's config surface; with a DSN, a concrete `Config.CompatibilityMode` is passed to the connector it owns, while an external pool must configure the driver side itself |
 | D5 | Integration DSN variable names | `OPENGAUSS_DSN` for the default target; the acceptance runner also reads `OPENGAUSS_BCOMPAT_DSN`/`OPENGAUSS_CCOMPAT_DSN`/`OPENGAUSS_DCOMPAT_DSN` for the compatibility targets and an optional `OPENGAUSS_LEGACY_DSN` (not verified in this release) |
 | D6 | Auto-increment DDL | `serial` family; revisited only if live evidence shows a regression or a sequence-less path is required |

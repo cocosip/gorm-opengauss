@@ -4,9 +4,11 @@ An openGauss dialector for [GORM](https://gorm.io), built on
 [go-opengauss](https://github.com/cocosip/go-opengauss) (the `database/sql` driver for the native openGauss
 wire protocol).
 
-> **Status: release-ready for openGauss 7.0.0 on the driver v0.3.1 baseline.** 110 offline tests pass with no
-> database (94.4% root-package statement coverage). GORM is v1.31.2 and the module language version stays
-> `go 1.26.0`. The 33-test live suite passed on openGauss 7.0.0 (build 2397a86f) with driver v0.3.0 and GORM
+> **Status: v0.4.0 — release-ready for openGauss 7.0.0 on the driver v0.4.0 baseline.** 110 offline tests pass
+> with no database (94.4% root-package statement coverage). GORM is v1.31.2 and the module language version is
+> `go 1.27.0`. v0.4.0 is a toolchain and dependency maintenance release: it raises the module's Go version and
+> moves the driver to v0.4.0 (which raises its minimum toolchain to Go 1.27.0, with no API change); no dialect
+> code changed. The 33-test live suite passed on openGauss 7.0.0 (build 2397a86f) with driver v0.3.0 and GORM
 > v1.31.2 on 2026-12-17, run as `SYSADMIN` (`ogadmin`) over `sslmode=require`, in PG (`appdb`), A
 > (`appdb_a`), B (`appdb_b`), C (`appdb_c`) and D (`appdb_d`): 31 pass / 2 skip in PG, A, C and D, 32 pass /
 > 1 skip in B. The skips are the B-only boundary case on non-B modes and the listener case while the
@@ -21,9 +23,9 @@ wire protocol).
 
 | Item | Baseline |
 | --- | --- |
-| Go | module `go 1.26.0` |
+| Go | module `go 1.27.0` |
 | GORM | `gorm.io/gorm` v1.31.2 (verified; older versions are not targeted) |
-| Driver | `github.com/cocosip/go-opengauss` v0.3.1 |
+| Driver | `github.com/cocosip/go-opengauss` v0.4.0 |
 | Server | openGauss 7.x verified (7.0.0); 6.x/5.x are not verified in this release (deferred) |
 | CGO | Not required; both the driver and this dialector are pure Go |
 

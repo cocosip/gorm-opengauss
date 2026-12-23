@@ -1,9 +1,9 @@
 module github.com/cocosip/gorm-opengauss
 
-go 1.26.0
+go 1.27.0
 
 require (
-	github.com/cocosip/go-opengauss v0.3.1
+	github.com/cocosip/go-opengauss v0.4.0
 	gorm.io/gorm v1.31.2
 )
 

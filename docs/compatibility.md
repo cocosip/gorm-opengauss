@@ -30,6 +30,11 @@ off. Logical replication passed as `ogadmin` in all five. The previous v0.2.0 ru
 and is superseded by this v0.3.0 run. openGauss 6.x/5.x are not verified and are out of scope for this
 release.
 
+This matrix is the recorded 2026-12-17 run on driver v0.3.0, GORM v1.31.2 and Go 1.26.0. The current v0.4.0
+module pins driver v0.4.0 and Go 1.27.0; the driver change raises its minimum toolchain only (no API change),
+and the live matrix was not re-run for v0.4.0. The offline suite and integration-test compilation pass on the
+v0.4.0 baseline.
+
 ## Feature matrix
 
 | Feature | 7.0 PG | 7.0 A | 7.0 B | 7.0 C | 7.0 D |

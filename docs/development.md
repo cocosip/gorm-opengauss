@@ -5,33 +5,36 @@ lives in [design.md](design.md); the per-mode feature matrix lives in [compatibi
 
 ## 1. Release status
 
-**Release-ready for the documented scope.** Offline checks and the complete live suite are green on the
-current dependency set.
+**v0.4.0 is release-ready for the documented scope.** Offline checks are green on the current dependency set;
+the recorded live suite below ran on driver v0.3.0 and was not repeated for v0.4.0.
 
-| Item | Verified value |
+| Item | Value |
 | --- | --- |
+| Release | **v0.4.0** |
 | Server | openGauss **7.0.0 build 2397a86f** |
-| Driver | `github.com/cocosip/go-opengauss` **v0.3.0** (remote module, no `replace`) |
+| Driver | `github.com/cocosip/go-opengauss` **v0.4.0** (remote module, no `replace`) |
 | GORM | `gorm.io/gorm` **v1.31.2** |
-| Go | module `go 1.26.0`; build, tests and lint run with the `go1.26.0` toolchain |
+| Go | module `go 1.27.0`; build, tests and lint run with a `go1.27.x` toolchain |
 | Other dependencies | `jinzhu/inflection v1.0.0`, `jinzhu/now v1.1.5`, `golang.org/x/text v0.45.0` (latest compatible versions) |
-| Offline suite | **110 tests pass**, 94.4% root-package statement coverage, `golangci-lint` 0 issues |
-| Live suite | **33 integration tests**; see the recorded run below |
+| Offline suite | **110 tests pass** (verified 2026-12-23 with `go1.27.5`), 94.4% root-package statement coverage, `golangci-lint` 0 issues |
+| Live suite | **33 integration tests** on driver v0.3.0; see the recorded run below |
 
-The module pins driver v0.3.1 (the B-mode `U&"..."` identifier quoting patch); the recorded live run below was
-made with driver v0.3.0.
+v0.4.0 is a toolchain and dependency maintenance release. The module now declares `go 1.27.0`, the driver is
+`go-opengauss` v0.4.0 (minimum Go toolchain raised to 1.27.0; no driver API change), and GORM v1.31.2 and the
+other indirect modules are unchanged. No dialect code changed in this release. The recorded live run below
+was made with driver v0.3.0.
 
 ### Scope
 
-- **Supported and verified**: openGauss 7.x (verified on 7.0.0), all five database compatibility modes
-  **A, B, C, PG and D**, GORM v1.31.2, Go 1.26.0.
+- **Supported**: openGauss 7.x (live-verified on 7.0.0), all five database compatibility modes
+  **A, B, C, PG and D**, GORM v1.31.2, Go 1.27.0.
 - **Not verified / out of scope for this release**: openGauss 6.x and 5.x (no server available; deferred),
   GORM versions other than v1.31.2, and the driver-level non-goals listed in design.md §1.3 (dolphin/MySQL
   wire listener, streaming logical replication, oGRAC, fully encrypted database, HA/OM/CM tooling).
 - The acceptance runner still accepts an optional `OPENGAUSS_LEGACY_DSN` environment variable, but no
   legacy-server result is claimed in this release.
 
-## 2. Live verification record (2026-12-17)
+## 2. Live verification record (2026-12-17, driver v0.3.0)
 
 Environment: `172.16.2.101:5432`, openGauss 7.0.0 build 2397a86f, driver v0.3.0, GORM v1.31.2, Go 1.26.0,
 `sslmode=require`, account `ogadmin` (`SYSADMIN`).
