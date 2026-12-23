@@ -680,19 +680,24 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
 
 ## 12. CI/CD, lint and repository hygiene
 
-Derived from `gorm-oceanbase`, which is the reference for this project's pipeline shape:
+Aligned with the GORM/driver workflow shape; this repository keeps its own copy of the workflow files:
 
 | Workflow | Trigger | Content |
 | --- | --- | --- |
-| `ci.yml` | push/PR to `master`/`main`, manual | Test matrix on Ubuntu/Windows/macOS with `CGO_ENABLED=0` (unit tests), Ubuntu-only `go mod verify`, `go build ./...`, integration-suite compile, race + coverage with the artifact uploaded, and a lint job |
-| `codeql.yml` | push/PR, weekly cron, manual | Go analysis with `build-mode: manual` |
-| `release.yml` | tag `v*` | tests, build, changelog from `git log`, GitHub release |
+| `ci.yml` | push to `master`/`main`/`develop` and tags `v*`, PR, manual | Linux test job (`go mod verify`, `go build ./...`, `go test ./...` offline, root-package coverage floor 93% with artifact, integration-suite compile); platform job on Linux arm64/Windows/macOS (build, vet, unit tests); lint (gofmt, `go mod tidy -diff`, actionlint, golangci-lint); Linux race job; five-target CGO-disabled cross-build; tag-only release job gated on all five jobs |
+| `codeql.yml` | push to `master`/`main`/`develop` and tags `v*`, PR, weekly cron, manual | Go analysis with `build-mode: manual` |
+| `release.yml` | `workflow_call` from the `ci.yml` release job | changelog from `git log`, prerelease classification, GitHub release; no duplicate tests or builds |
 | `dependabot.yml` | weekly | grouped `github-actions` and `gomod` updates |
 
 Rules:
 
 - The module declares `go 1.27.0`; CI runs a `1.27.x` toolchain with `GOTOOLCHAIN: local`, matching the
   driver's minimum and `golangci-lint` v2.14.0's requirement.
+- Unit tests run over `./...`; coverage is measured on the library root package (`.`) so the live
+  acceptance runner in `cmd/` does not dilute the denominator.
+- A tag release is created only after test, platform, lint, race and build all pass. Prerelease tags
+  (`rc`, `alpha`, `beta`, `pre`, `dev`, `snapshot`, `nightly`) are published as prereleases and are
+  not marked latest.
 - Lint job: `gofmt -l` over `git ls-files '*.go'`, `go mod tidy -diff`, `actionlint` (pinned), and
   `golangci-lint` v2.14.0 with `--build-tags=integration` so the integration suite is linted too.
 - `.golangci.yml`: `version: "2"`, `timeout: 10m`, linters `errcheck`, `govet`, `ineffassign`,
