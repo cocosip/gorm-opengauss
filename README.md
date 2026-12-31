@@ -4,20 +4,22 @@ An openGauss dialector for [GORM](https://gorm.io), built on
 [go-opengauss](https://github.com/cocosip/go-opengauss) (the `database/sql` driver for the native openGauss
 wire protocol).
 
-> **Status: v0.4.0 — release-ready for openGauss 7.0.0 on the driver v0.4.0 baseline.** 110 offline tests pass
+> **Status: v0.5.0 — release-ready for openGauss 7.0.0 on the driver v0.5.0 baseline.** 110 offline tests pass
 > with no database (94.4% root-package statement coverage). GORM is v1.31.2 and the module language version is
-> `go 1.27.0`. v0.4.0 is a toolchain and dependency maintenance release: it raises the module's Go version and
-> moves the driver to v0.4.0 (which raises its minimum toolchain to Go 1.27.0, with no API change); no dialect
-> code changed. The 33-test live suite passed on openGauss 7.0.0 (build 2397a86f) with driver v0.3.0 and GORM
+> `go 1.27.0`. v0.5.0 is a dependency maintenance release: it moves the driver to v0.5.0, which exports
+> `Config.Passfile` and `Config.SSLPassword` and fixes MD5-SHA256 (authentication request 11) against
+> openGauss 7.0.0; no dialect code changed and no driver API used here changed. The 33-test live suite was
+> recorded on openGauss 7.0.0 (build 2397a86f) with driver v0.3.0 and GORM
 > v1.31.2 on 2026-12-17, run as `SYSADMIN` (`ogadmin`) over `sslmode=require`, in PG (`appdb`), A
 > (`appdb_a`), B (`appdb_b`), C (`appdb_c`) and D (`appdb_d`): 31 pass / 2 skip in PG, A, C and D, 32 pass /
 > 1 skip in B. The skips are the B-only boundary case on non-B modes and the listener case while the
 > server's thread pool is on; the listener case passed separately in all five databases with the thread pool
 > temporarily off and restored afterwards. The logical-replication case passed in all five as SYSADMIN.
 > Compatibility-mode declaration, foreign-key/check error translation, column rename/drop and changed column
-> comments are covered live too. The verification record is in [docs/development.md](docs/development.md);
-> the per-mode matrix is in [docs/compatibility.md](docs/compatibility.md). openGauss 6.x/5.x are not verified
-> in this release (no servers available; deferred).
+> comments are covered live too. The live matrix was not re-run for driver v0.4.0 or v0.5.0; the per-mode
+> matrix is in [docs/compatibility.md](docs/compatibility.md) and release history is in
+> [docs/changelog.md](docs/changelog.md). openGauss 6.x/5.x are not verified in this release (no servers
+> available; deferred).
 
 ## Requirements
 
@@ -25,7 +27,7 @@ wire protocol).
 | --- | --- |
 | Go | module `go 1.27.0` |
 | GORM | `gorm.io/gorm` v1.31.2 (verified; older versions are not targeted) |
-| Driver | `github.com/cocosip/go-opengauss` v0.4.0 |
+| Driver | `github.com/cocosip/go-opengauss` v0.5.0 |
 | Server | openGauss 7.x verified (7.0.0); 6.x/5.x are not verified in this release (deferred) |
 | CGO | Not required; both the driver and this dialector are pure Go |
 
@@ -220,13 +222,16 @@ db, err := gorm.Open(opengauss.New(opengauss.Config{Conn: sql.OpenDB(connector)}
 The dialector keeps one input shape (`DSN` or `Conn`) instead of mirroring the driver's config surface; a
 `*sql.DB` built this way is probed like any other.
 
-The same structured path carries the driver v0.2.0 options that a DSN cannot express:
+The same structured path carries driver options that a DSN cannot express or that the dialector does not
+mirror:
 
 | Driver `Config` field | Effect |
 | --- | --- |
 | `Logger *slog.Logger` | Driver connection, prepare, query and command diagnostics; nil keeps the driver silent. This is separate from GORM's logger |
 | `NoticeHandler func(*opengauss.Error)` | Receives NOTICE and WARNING messages on pooled connections; the callback runs on the connection's read goroutine, so keep it short |
 | `PreparedBinaryResults bool` | Requests binary results for int2/int4/int8, bytea and uuid on prepared statements. Pair it with GORM's `PrepareStmt: true`; one-shot queries stay text |
+| `Passfile string` | Driver v0.5.0: path to a libpq-compatible password file. An explicit non-empty path is validated when the connector is built; an explicit `Password` keeps precedence |
+| `SSLPassword string` | Driver v0.5.0: passphrase for an RFC 1423 encrypted `sslkey`; never included in errors or `Config.String` |
 
 Assign them to the `Config` returned by `ParseDSN` before calling `NewConnectorFromConfig`, as in the
 example above. The dialector never exposes or rewrites these driver settings itself.
@@ -544,15 +549,15 @@ go run ./cmd/gorm-ogtest -out gorm-ogtest-report.json \
 Use a `SYSADMIN` account for the live run so the logical-replication case executes instead of
 skipping on replication privileges. The listener case additionally needs `enable_thread_pool=off`.
 A missing `OPENGAUSS_DSN` is a skip, never a pass. Recorded results live in
-[docs/development.md](docs/development.md) and [docs/compatibility.md](docs/compatibility.md).
+[docs/compatibility.md](docs/compatibility.md); release history is in
+[docs/changelog.md](docs/changelog.md).
 
 ## Documentation
 
 - [Design](docs/design.md): driver capability boundaries, `Initialize`, SQL generation, type mapping,
-  Migrator, error translation, CI/CD, milestones, risks
-- [Development plan and progress](docs/development.md): tasks, dependencies, acceptance status, and the
-  verification matrix of what has actually passed against a live server
+  Migrator, error translation, CI/CD, risks
 - [Compatibility matrix](docs/compatibility.md): feature × server version × compatibility mode matrix
+- [Changelog](docs/changelog.md): release history, dependency baselines and verification status
 
 ## License
 

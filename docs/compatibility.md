@@ -1,7 +1,7 @@
 # gorm-opengauss compatibility matrix
 
 This matrix records what was actually executed on openGauss 7.0.0. It complements
-[development.md](development.md), which is the source of truth for the verified release scope.
+[changelog.md](changelog.md) and the release scope in the README.
 
 ## Legend
 
@@ -30,10 +30,11 @@ off. Logical replication passed as `ogadmin` in all five. The previous v0.2.0 ru
 and is superseded by this v0.3.0 run. openGauss 6.x/5.x are not verified and are out of scope for this
 release.
 
-This matrix is the recorded 2026-12-17 run on driver v0.3.0, GORM v1.31.2 and Go 1.26.0. The current v0.4.0
-module pins driver v0.4.0 and Go 1.27.0; the driver change raises its minimum toolchain only (no API change),
-and the live matrix was not re-run for v0.4.0. The offline suite and integration-test compilation pass on the
-v0.4.0 baseline.
+This matrix is the recorded 2026-12-17 run on driver v0.3.0, GORM v1.31.2 and Go 1.26.0. The current v0.5.0
+module pins driver v0.5.0 and Go 1.27.0. Driver v0.4.0 raises its minimum Go toolchain only, and v0.5.0 adds
+`Config.Passfile`/`Config.SSLPassword` and fixes MD5-SHA256 authentication; neither changes the driver API or
+dialect behaviour used here, so the live matrix was not re-run for v0.4.0 or v0.5.0. The offline suite and
+integration-test compilation pass on the v0.5.0 baseline.
 
 ## Feature matrix
 
@@ -98,4 +99,5 @@ v0.4.0 baseline.
 
 - Integration suite: `go test -tags=integration ./tests/integration -run OpenGauss -count=1`.
 - Acceptance runner: `go run ./cmd/gorm-ogtest -target name=dsn ... -out gorm-ogtest-report.json`.
-- Per-target counts, scope and commands are recorded in [development.md](development.md).
+- Per-target counts are summarized above; verification commands are in the README and release history is in
+  [changelog.md](changelog.md).

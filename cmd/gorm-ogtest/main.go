@@ -1,6 +1,6 @@
 // Command gorm-ogtest runs a shared acceptance case list against one or more
 // openGauss DSNs and writes a JSON report with pass/fail/skip/not-applicable
-// counts. It is the M3 acceptance runner described in docs/development.md.
+// counts. It is the shared acceptance runner described in the README.
 package main
 
 import (
